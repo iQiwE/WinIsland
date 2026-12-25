@@ -1,0 +1,1073 @@
+export struct AudioDeviceItem {
+    id: string,
+    name: string,
+    is-default: bool,
+    selected: bool,
+}
+
+export struct AudioAppItem {
+    pid: int,
+    name: string,
+    volume: float,
+    muted: bool,
+    active: bool,
+    pinned: bool,
+}
+
+component IconButton inherits Rectangle {
+    in property <string> icon-commands;
+    in property <length> icon-size: 16px;
+    in property <color> icon-color: #f4f4f7;
+    in property <color> hover-bg: rgba(255, 255, 255, 0.12);
+    in property <bool> active-bg: false;
+    in property <color> active-color: rgba(255, 255, 255, 0.92);
+    in property <color> active-icon-color: #0e0e12;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: 16px;
+    background: root.active-bg
+        ? (touch.has-hover ? rgba(255, 255, 255, 1.0) : root.active-color)
+        : (touch.has-hover && root.enabled ? root.hover-bg : transparent);
+    opacity: root.enabled ? (touch.pressed ? 0.72 : 1.0) : 0.35;
+
+    animate background { duration: 140ms; easing: ease-out; }
+    animate opacity { duration: 100ms; easing: ease-out; }
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon-commands;
+        fill: root.active-bg ? root.active-icon-color : root.icon-color;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component SlimSlider inherits Rectangle {
+    in property <float> value: 0.5;
+    in property <bool> muted: false;
+    in property <color> fill-color: #f4f4f7;
+    in property <color> track-color: rgba(255, 255, 255, 0.14);
+    callback changed(float);
+
+    private property <bool> dragging: false;
+    private property <float> drag-value: 0.0;
+    private property <float> display-value: Math.max(0.0, Math.min(1.0, root.dragging ? root.drag-value : root.value));
+    private property <length> track-h: (touch.has-hover || root.dragging) ? 6px : 4px;
+
+    height: 22px;
+    background: transparent;
+
+    function update-from-x(mx: length) {
+        let ratio = Math.max(0.0, Math.min(1.0, mx / Math.max(1px, root.width)));
+        root.drag-value = ratio;
+        root.changed(ratio);
+    }
+
+    track := Rectangle {
+        y: (parent.height - root.track-h) / 2;
+        width: parent.width;
+        height: root.track-h;
+        border-radius: root.track-h / 2;
+        background: root.track-color;
+        clip: true;
+
+        animate height, y, border-radius { duration: 120ms; easing: ease-out; }
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            height: parent.height;
+            width: parent.width * root.display-value;
+            border-radius: parent.border-radius;
+            background: root.muted ? rgba(255, 255, 255, 0.30) : root.fill-color;
+        }
+    }
+
+    thumb := Rectangle {
+        width: (touch.has-hover || root.dragging) ? 12px : 0px;
+        height: self.width;
+        border-radius: self.width / 2;
+        x: Math.max(0px, Math.min(parent.width - self.width, parent.width * root.display-value - self.width / 2));
+        y: (parent.height - self.height) / 2;
+        background: #ffffff;
+        opacity: (touch.has-hover || root.dragging) ? 1.0 : 0.0;
+
+        animate width, opacity { duration: 120ms; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.dragging = true;
+                root.update-from-x(self.mouse-x);
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+
+        moved => {
+            if (root.dragging) {
+                root.update-from-x(self.mouse-x);
+            }
+        }
+    }
+}
+
+component MiniEqualizer inherits Rectangle {
+    in property <bool> playing: false;
+    in property <color> bar-color: #6ce5a5;
+
+    private property <float> t: root.playing ? (animation-tick() / 1s) : 0.0;
+
+    width: 14px;
+    height: 14px;
+    background: transparent;
+
+    Rectangle {
+        x: 1px;
+        width: 2.5px;
+        height: root.playing
+            ? (4px + 8px * (0.5 + 0.5 * Math.sin(1rad * root.t * 6.8)))
+            : 3px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 1.5px;
+        background: root.playing ? root.bar-color : rgba(255, 255, 255, 0.35);
+    }
+
+    Rectangle {
+        x: 5.5px;
+        width: 2.5px;
+        height: root.playing
+            ? (4px + 9px * (0.5 + 0.5 * Math.sin(1rad * (root.t * 8.1 + 1.4))))
+            : 3px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 1.5px;
+        background: root.playing ? root.bar-color : rgba(255, 255, 255, 0.35);
+    }
+
+    Rectangle {
+        x: 10px;
+        width: 2.5px;
+        height: root.playing
+            ? (4px + 7px * (0.5 + 0.5 * Math.sin(1rad * (root.t * 7.3 + 2.7))))
+            : 3px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 1.5px;
+        background: root.playing ? root.bar-color : rgba(255, 255, 255, 0.35);
+    }
+}
+
+component MarqueeTitle inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <color> text-color: #f5f5fa;
+
+    private property <length> overflow-px: Math.max(0px, measure.preferred-width - root.width);
+    private property <bool> scrolling: root.active && root.overflow-px > 4px;
+    private property <float> cycle-px: (measure.preferred-width + 28px) / 1px;
+    private property <float> offset-px: root.scrolling
+        ? Math.mod((animation-tick() / 1s) * 28.0, root.cycle-px)
+        : 0.0;
+
+    height: 20px;
+    clip: true;
+    background: transparent;
+
+    measure := Text {
+        visible: false;
+        text: root.text;
+        font-size: 12.5px;
+        font-weight: 500;
+    }
+
+    if !root.scrolling: Text {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: root.text-color;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.scrolling: Text {
+        x: -root.offset-px * 1px;
+        y: 0px;
+        height: root.height;
+        text: root.text;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: root.text-color;
+        vertical-alignment: center;
+    }
+
+    if root.scrolling: Text {
+        x: (root.cycle-px - root.offset-px) * 1px;
+        y: 0px;
+        height: root.height;
+        text: root.text;
+        font-size: 12.5px;
+        font-weight: 500;
+        color: root.text-color;
+        vertical-alignment: center;
+    }
+}
+
+component DockChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: root.active
+        ? rgba(108, 229, 165, 0.25)
+        : (touch.has-hover ? rgba(255, 255, 255, 0.14) : transparent);
+
+    Text {
+        text: root.label;
+        font-size: 10px;
+        font-weight: 600;
+        color: root.active ? #6ce5a5 : rgba(255, 255, 255, 0.55);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component MixerAppRow inherits HorizontalLayout {
+    in property <AudioAppItem> app;
+    in property <string> icon-vol;
+    in property <string> icon-mute;
+    in property <string> icon-pin-filled;
+    in property <string> icon-pin-outline;
+    callback mute-toggled(int);
+    callback volume-changed(int, float);
+    callback pin-toggled(string);
+
+    height: 30px;
+    spacing: 6px;
+
+    IconButton {
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        y: (parent.height - self.height) / 2;
+        icon-commands: (root.app.muted || root.app.volume <= 0.001)
+            ? root.icon-mute
+            : root.icon-vol;
+        icon-size: 13px;
+        icon-color: root.app.muted
+            ? rgba(255, 110, 110, 0.85)
+            : rgba(255, 255, 255, 0.65);
+        clicked => { root.mute-toggled(root.app.pid); }
+    }
+
+    Rectangle {
+        width: 5px;
+        height: 5px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 2.5px;
+        background: root.app.active && !root.app.muted
+            ? #6ce5a5
+            : rgba(255, 255, 255, 0.22);
+    }
+
+    Text {
+        width: 92px;
+        text: root.app.name;
+        font-size: 11.5px;
+        color: root.app.muted
+            ? rgba(255, 255, 255, 0.42)
+            : (root.app.active ? rgba(255, 255, 255, 0.90) : rgba(255, 255, 255, 0.62));
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    SlimSlider {
+        horizontal-stretch: 1;
+        y: (parent.height - self.height) / 2;
+        value: root.app.volume;
+        muted: root.app.muted;
+        fill-color: root.app.pinned ? #6ce5a5 : #79b8ff;
+        changed(val) => { root.volume-changed(root.app.pid, val); }
+    }
+
+    Text {
+        width: 30px;
+        text: root.app.muted
+            ? "—"
+            : (Math.round(root.app.volume * 100) + "%");
+        font-size: 10.5px;
+        color: rgba(255, 255, 255, 0.55);
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    IconButton {
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        y: (parent.height - self.height) / 2;
+        icon-commands: root.app.pinned ? root.icon-pin-filled : root.icon-pin-outline;
+        icon-size: 12px;
+        icon-color: root.app.pinned
+            ? #ffd479
+            : rgba(255, 255, 255, 0.35);
+        clicked => { root.pin-toggled(root.app.name); }
+    }
+}
+
+export component IslandWindow inherits Window {
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    title: "WinIsland";
+
+    in property <length> island-width: 248px;
+    in property <length> island-height: 40px;
+    in property <length> corner-radius: 8px;
+    in property <float> island-opacity: 1.0;
+    in property <float> chrome-opacity: 1.0;
+    in property <float> expand-progress: 0.0;
+    in property <bool> expanded: false;
+    in property <bool> position-locked: false;
+    in property <bool> is-vertical-pill: false;
+    in property <int> dock-edge-idx: 0;
+
+    in property <string> track-title: "Нет активного медиа";
+    in property <string> track-artist: "";
+    in property <bool> is-playing: false;
+    in property <bool> has-media: false;
+    in property <bool> has-cover: false;
+    in property <image> cover-art;
+
+    in property <float> master-volume: 0.5;
+    in property <bool> master-muted: false;
+    in property <bool> has-mic: false;
+    in property <float> mic-volume: 0.8;
+    in property <bool> mic-muted: false;
+    in property <string> selected-device-name: "Устройство по умолчанию";
+    in property <bool> device-menu-open: false;
+    in property <bool> mixer-open: false;
+    in property <[AudioDeviceItem]> audio-devices: [];
+    in property <[AudioAppItem]> pinned-apps: [];
+    in property <[AudioAppItem]> audio-apps: [];
+
+    callback toggle-expand();
+    callback toggle-lock();
+    callback set-dock-edge(int);
+    callback toggle-device-menu();
+    callback select-audio-device(string);
+    callback toggle-mixer-open();
+    callback app-pin-toggled(string);
+    callback drag-started();
+    callback drag-moved();
+    callback drag-ended();
+    callback resize-started();
+    callback resize-moved();
+    callback resize-ended();
+    callback media-prev();
+    callback media-play-pause();
+    callback media-next();
+    callback master-volume-changed(float);
+    callback master-mute-toggled();
+    callback mic-volume-changed(float);
+    callback mic-mute-toggled();
+    callback app-volume-changed(int, float);
+    callback app-mute-toggled(int);
+
+    width: root.island-width;
+    height: root.island-height;
+
+    private property <float> collapsed-alpha: Math.max(0.0, Math.min(1.0, 1.0 - root.expand-progress * 2.4));
+    private property <float> expanded-alpha: Math.max(0.0, Math.min(1.0, (root.expand-progress - 0.25) / 0.75));
+    private property <string> icon-note: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+    private property <string> icon-prev: "M6 6h2v12H6zm3.5 6 8.5 6V6z";
+    private property <string> icon-next: "M16 6h2v12h-2zm-10 12 8.5-6L6 6z";
+    private property <string> icon-play: "M8 5v14l11-7z";
+    private property <string> icon-pause: "M6 19h4V5H6v14zm8-14v14h4V5h-4z";
+    private property <string> icon-vol: "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z";
+    private property <string> icon-mute: "M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z";
+    private property <string> icon-mic: "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z";
+    private property <string> icon-mic-off: "M19 11h-1.7c0 .74-.16 1.43-.43 2.05l1.23 1.23c.56-.98.9-2.09.9-3.28zm-4.02.17c0-.06.02-.11.02-.17V5c0-1.66-1.34-3-3-3S9 3.34 9 5v.18l5.98 5.99zM4.27 3 3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z";
+    private property <string> icon-lock: "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6zm9 14H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2z";
+    private property <string> icon-unlock: "M18 8h-1V6c0-2.76-2.24-5-5-5-2.28 0-4.27 1.54-4.84 3.75-.14.54.18 1.08.72 1.22.53.14 1.08-.18 1.22-.72C9.44 3.93 10.63 3 12 3c1.66 0 3 1.34 3 3v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10zm-6-3c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2z";
+    private property <string> icon-star-filled: "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z";
+    private property <string> icon-star-outline: "M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z";
+    private property <string> icon-resize: "M22 22h-2v-2h2v2zm0-4h-2v-2h2v2zm-4 4h-2v-2h2v2zm4-8h-2v-2h2v2zm-8 8h-2v-2h2v2zm4-4h-2v-2h2v2z";
+
+    shell := Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.corner-radius;
+        background: rgba(16, 16, 20, 0.72 * root.chrome-opacity);
+        border-width: 1px;
+        border-color: rgba(255, 255, 255, 0.10 * root.chrome-opacity);
+        opacity: root.island-opacity;
+        clip: true;
+
+        Rectangle {
+            x: 10px;
+            y: 1px;
+            width: parent.width - 20px;
+            height: 1px;
+            background: rgba(255, 255, 255, 0.08 * root.chrome-opacity);
+        }
+
+        // --- СВЁРНУТОЕ СОСТОЯНИЕ (ГОРИЗОНТАЛЬНАЯ ПИЛЮЛЯ: Top / Bottom) ---
+        if !root.is-vertical-pill: pill := Rectangle {
+            width: parent.width;
+            height: 40px;
+            background: transparent;
+            opacity: root.collapsed-alpha;
+            visible: self.opacity > 0.01;
+
+            TouchArea {
+                mouse-cursor: root.position-locked ? pointer : grab;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        root.drag-started();
+                    } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        root.drag-ended();
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.drag-moved();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: center;
+
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: rgba(255, 255, 255, 0.08);
+                    opacity: root.chrome-opacity;
+                    clip: true;
+
+                    if root.has-cover: Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.cover-art;
+                        image-fit: cover;
+                    }
+
+                    if !root.has-cover: Path {
+                        x: 5px;
+                        y: 5px;
+                        width: 12px;
+                        height: 12px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: root.icon-note;
+                        fill: rgba(255, 255, 255, 0.65);
+                    }
+                }
+
+                MarqueeTitle {
+                    horizontal-stretch: 1;
+                    y: (parent.height - self.height) / 2;
+                    text: root.has-media ? root.track-title : "WinIsland";
+                    text-color: #f5f5fa;
+                    active: root.is-playing && !root.expanded;
+                }
+
+                MiniEqualizer {
+                    y: (parent.height - self.height) / 2;
+                    playing: root.is-playing;
+                    opacity: root.chrome-opacity;
+                }
+            }
+        }
+
+        // --- СВЁРНУТОЕ СОСТОЯНИЕ (ВЕРТИКАЛЬНАЯ ПИЛЮЛЯ: Left / Right) ---
+        if root.is-vertical-pill: vpill := Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+            opacity: root.collapsed-alpha;
+            visible: self.opacity > 0.01;
+
+            TouchArea {
+                mouse-cursor: root.position-locked ? pointer : grab;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        root.drag-started();
+                    } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        root.drag-ended();
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.drag-moved();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                alignment: center;
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 7px;
+                    background: rgba(255, 255, 255, 0.08);
+                    clip: true;
+
+                    if root.has-cover: Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.cover-art;
+                        image-fit: cover;
+                    }
+
+                    if !root.has-cover: Path {
+                        x: 6px;
+                        y: 6px;
+                        width: 12px;
+                        height: 12px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: root.icon-note;
+                        fill: rgba(255, 255, 255, 0.72);
+                    }
+                }
+
+                MiniEqualizer {
+                    x: (parent.width - self.width) / 2;
+                    playing: root.is-playing;
+                }
+            }
+        }
+
+        // --- РАЗВЁРНУТОЕ СОСТОЯНИЕ ---
+        expanded-body := Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+            opacity: root.expanded-alpha;
+            visible: self.opacity > 0.01;
+
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+
+                // Верхний ряд: обложка + метаданные + управление
+                HorizontalLayout {
+                    spacing: 12px;
+                    height: 54px;
+
+                    Rectangle {
+                        width: 52px;
+                        height: 52px;
+                        y: 1px;
+                        border-radius: 10px;
+                        background: rgba(255, 255, 255, 0.07);
+                        border-width: 1px;
+                        border-color: rgba(255, 255, 255, 0.08);
+                        clip: true;
+
+                        if root.has-cover: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: root.cover-art;
+                            image-fit: cover;
+                        }
+
+                        if !root.has-cover: Path {
+                            x: 15px;
+                            y: 15px;
+                            width: 22px;
+                            height: 22px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: root.icon-note;
+                            fill: rgba(255, 255, 255, 0.45);
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-expand(); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 3px;
+
+                        Text {
+                            text: root.has-media ? root.track-title : "Ничего не воспроизводится";
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            color: #f5f5fa;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.has-media
+                                ? (root.track-artist != "" ? root.track-artist : "Активная медиасессия")
+                                : "Запустите плеер или вкладку";
+                            font-size: 11.5px;
+                            color: rgba(255, 255, 255, 0.58);
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: center;
+
+                        IconButton {
+                            y: (parent.height - self.height) / 2;
+                            icon-commands: root.icon-prev;
+                            icon-size: 16px;
+                            enabled: root.has-media;
+                            clicked => { root.media-prev(); }
+                        }
+
+                        IconButton {
+                            y: (parent.height - self.height) / 2;
+                            width: 36px;
+                            height: 36px;
+                            border-radius: 18px;
+                            active-bg: true;
+                            icon-commands: root.is-playing ? root.icon-pause : root.icon-play;
+                            icon-size: 17px;
+                            enabled: root.has-media;
+                            clicked => { root.media-play-pause(); }
+                        }
+
+                        IconButton {
+                            y: (parent.height - self.height) / 2;
+                            icon-commands: root.icon-next;
+                            icon-size: 16px;
+                            enabled: root.has-media;
+                            clicked => { root.media-next(); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: rgba(255, 255, 255, 0.08);
+                }
+
+                // Выпадающий выбор устройства вывода звука (источника)
+                Rectangle {
+                    height: 24px;
+                    border-radius: 6px;
+                    background: dev-touch.has-hover
+                        ? rgba(255, 255, 255, 0.10)
+                        : rgba(255, 255, 255, 0.05);
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.06);
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        Text {
+                            text: root.device-menu-open ? "▾" : "▸";
+                            font-size: 10px;
+                            color: rgba(255, 255, 255, 0.55);
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.selected-device-name;
+                            font-size: 11px;
+                            color: rgba(255, 255, 255, 0.80);
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    dev-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-device-menu(); }
+                    }
+                }
+
+                if root.device-menu-open: VerticalLayout {
+                    spacing: 2px;
+
+                    for dev in root.audio-devices: Rectangle {
+                        height: 24px;
+                        border-radius: 6px;
+                        background: dev.selected
+                            ? rgba(108, 229, 165, 0.16)
+                            : (d-touch.has-hover ? rgba(255, 255, 255, 0.09) : rgba(255, 255, 255, 0.03));
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 6px;
+
+                            Rectangle {
+                                width: 5px;
+                                height: 5px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 2.5px;
+                                background: dev.selected ? #6ce5a5 : transparent;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: dev.name;
+                                font-size: 11px;
+                                color: dev.selected ? #f5f5fa : rgba(255, 255, 255, 0.72);
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            if dev.is-default: Text {
+                                text: "основн.";
+                                font-size: 9.5px;
+                                color: rgba(255, 255, 255, 0.42);
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        d-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-audio-device(dev.id); }
+                        }
+                    }
+                }
+
+                // Общая громкость выбранного устройства
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 8px;
+
+                    IconButton {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        y: (parent.height - self.height) / 2;
+                        icon-commands: (root.master-muted || root.master-volume <= 0.001)
+                            ? root.icon-mute
+                            : root.icon-vol;
+                        icon-size: 15px;
+                        icon-color: root.master-muted
+                            ? rgba(255, 110, 110, 0.90)
+                            : rgba(255, 255, 255, 0.85);
+                        clicked => { root.master-mute-toggled(); }
+                    }
+
+                    SlimSlider {
+                        horizontal-stretch: 1;
+                        y: (parent.height - self.height) / 2;
+                        value: root.master-volume;
+                        muted: root.master-muted;
+                        fill-color: #f4f4f7;
+                        changed(val) => { root.master-volume-changed(val); }
+                    }
+
+                    Text {
+                        width: 34px;
+                        text: root.master-muted
+                            ? "MUTE"
+                            : (Math.round(root.master-volume * 100) + "%");
+                        font-size: 10.5px;
+                        font-weight: 500;
+                        color: root.master-muted
+                            ? rgba(255, 110, 110, 0.85)
+                            : rgba(255, 255, 255, 0.65);
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Громкость и полный мут/анмут микрофона
+                HorizontalLayout {
+                    height: 26px;
+                    spacing: 8px;
+
+                    IconButton {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        y: (parent.height - self.height) / 2;
+                        enabled: root.has-mic;
+                        icon-commands: (!root.has-mic || root.mic-muted || root.mic-volume <= 0.001)
+                            ? root.icon-mic-off
+                            : root.icon-mic;
+                        icon-size: 15px;
+                        icon-color: root.mic-muted
+                            ? rgba(255, 110, 110, 0.90)
+                            : rgba(255, 255, 255, 0.85);
+                        clicked => { root.mic-mute-toggled(); }
+                    }
+
+                    SlimSlider {
+                        horizontal-stretch: 1;
+                        y: (parent.height - self.height) / 2;
+                        value: root.has-mic ? root.mic-volume : 0.0;
+                        muted: !root.has-mic || root.mic-muted;
+                        fill-color: #ff9f68;
+                        changed(val) => {
+                            if (root.has-mic) {
+                                root.mic-volume-changed(val);
+                            }
+                        }
+                    }
+
+                    Text {
+                        width: 34px;
+                        text: !root.has-mic
+                            ? "—"
+                            : (root.mic-muted ? "MUTE" : (Math.round(root.mic-volume * 100) + "%"));
+                        font-size: 10.5px;
+                        font-weight: 500;
+                        color: root.mic-muted && root.has-mic
+                            ? rgba(255, 110, 110, 0.85)
+                            : rgba(255, 255, 255, 0.65);
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Заголовок выпадающего микшера + кнопки выбора края (↑↓←→) + замок
+                HorizontalLayout {
+                    height: 22px;
+                    spacing: 4px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 5px;
+                        background: mix-hdr.has-hover ? rgba(255, 255, 255, 0.07) : transparent;
+
+                        HorizontalLayout {
+                            padding-left: 4px;
+                            padding-right: 4px;
+                            spacing: 5px;
+
+                            Text {
+                                text: root.mixer-open ? "▾" : "▸";
+                                font-size: 10px;
+                                color: rgba(255, 255, 255, 0.55);
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "МИКШЕР (" + root.audio-apps.length + ")";
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: rgba(255, 255, 255, 0.52);
+                                letter-spacing: 0.7px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        mix-hdr := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-mixer-open(); }
+                        }
+                    }
+
+                    // Кнопки закрепления у любого края экрана
+                    Rectangle {
+                        border-radius: 6px;
+                        background: rgba(255, 255, 255, 0.04);
+                        HorizontalLayout {
+                            padding: 1px;
+                            spacing: 1px;
+                            DockChip { label: "↑"; active: root.dock-edge-idx == 0; clicked => { root.set-dock-edge(0); } }
+                            DockChip { label: "↓"; active: root.dock-edge-idx == 1; clicked => { root.set-dock-edge(1); } }
+                            DockChip { label: "←"; active: root.dock-edge-idx == 2; clicked => { root.set-dock-edge(2); } }
+                            DockChip { label: "→"; active: root.dock-edge-idx == 3; clicked => { root.set-dock-edge(3); } }
+                        }
+                    }
+
+                    IconButton {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 10px;
+                        y: (parent.height - self.height) / 2;
+                        icon-commands: root.position-locked ? root.icon-lock : root.icon-unlock;
+                        icon-size: 12px;
+                        icon-color: root.position-locked
+                            ? #6ce5a5
+                            : rgba(255, 255, 255, 0.50);
+                        clicked => { root.toggle-lock(); }
+                    }
+                }
+
+                // Закреплённые источники (всегда видны даже когда выпадающий список свёрнут)
+                if !root.mixer-open && root.pinned-apps.length > 0: VerticalLayout {
+                    spacing: 2px;
+                    for app in root.pinned-apps: MixerAppRow {
+                        app: app;
+                        icon-vol: root.icon-vol;
+                        icon-mute: root.icon-mute;
+                        icon-pin-filled: root.icon-star-filled;
+                        icon-pin-outline: root.icon-star-outline;
+                        mute-toggled(pid) => { root.app-mute-toggled(pid); }
+                        volume-changed(pid, val) => { root.app-volume-changed(pid, val); }
+                        pin-toggled(name) => { root.app-pin-toggled(name); }
+                    }
+                }
+
+                // Полный выпадающий список приложений
+                if root.mixer-open: VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 4px;
+
+                    if root.audio-apps.length == 0: Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        background: rgba(255, 255, 255, 0.03);
+
+                        Text {
+                            text: "Нет активных источников звука";
+                            font-size: 11px;
+                            color: rgba(255, 255, 255, 0.40);
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.audio-apps.length > 0: Flickable {
+                        vertical-stretch: 1;
+                        content-height: root.audio-apps.length * 32px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            for app in root.audio-apps: MixerAppRow {
+                                app: app;
+                                icon-vol: root.icon-vol;
+                                icon-mute: root.icon-mute;
+                                icon-pin-filled: root.icon-star-filled;
+                                icon-pin-outline: root.icon-star-outline;
+                                mute-toggled(pid) => { root.app-mute-toggled(pid); }
+                                volume-changed(pid, val) => { root.app-volume-changed(pid, val); }
+                                pin-toggled(name) => { root.app-pin-toggled(name); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Полоса перетаскивания сверху развёрнутого островка
+            drag-bar := Rectangle {
+                x: (parent.width - 72px) / 2;
+                y: 0px;
+                width: 72px;
+                height: 12px;
+                background: transparent;
+
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 4px;
+                    width: 36px;
+                    height: 3px;
+                    border-radius: 1.5px;
+                    background: root.position-locked
+                        ? rgba(108, 229, 165, 0.45)
+                        : (drag-touch.has-hover ? rgba(255, 255, 255, 0.45) : rgba(255, 255, 255, 0.18));
+                    animate background { duration: 120ms; }
+                }
+
+                drag-touch := TouchArea {
+                    enabled: !root.position-locked;
+                    mouse-cursor: self.pressed ? grabbing : grab;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.drag-started();
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            root.drag-ended();
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.drag-moved();
+                        }
+                    }
+                }
+            }
+
+            // Уголок изменения размера (справа снизу, без ограничения по высоте)
+            if !root.position-locked: resize-grip := Rectangle {
+                x: parent.width - self.width;
+                y: parent.height - self.height;
+                width: 16px;
+                height: 16px;
+                background: transparent;
+
+                Path {
+                    x: 2px;
+                    y: 2px;
+                    width: 11px;
+                    height: 11px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: root.icon-resize;
+                    fill: resize-touch.has-hover
+                        ? rgba(255, 255, 255, 0.72)
+                        : rgba(255, 255, 255, 0.25);
+                }
+
+                resize-touch := TouchArea {
+                    mouse-cursor: nwse-resize;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.resize-started();
+                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                            root.resize-ended();
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.resize-moved();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

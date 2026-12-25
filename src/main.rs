@@ -1,0 +1,1731 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod config;
+mod media;
+mod mixer;
+mod tray;
+mod window;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use config::{AppConfig, DockEdge, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W, MIN_EXTRA_H};
+use media::{CoverUpdate, MediaController, MediaUpdate};
+use mixer::{AppSessionSnapshot, MixerController, MixerSnapshot};
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::{
+    ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak,
+};
+use tray::{TrayAction, TrayHandles};
+use window::BackdropKind;
+use windows::Win32::Foundation::HWND;
+
+slint::include_modules!();
+
+const COLLAPSED_BASE_W: f32 = 248.0;
+const COLLAPSED_H: f32 = 40.0;
+const VPILL_W: f32 = 40.0;
+const VPILL_H: f32 = 120.0;
+const EDGE_MARGIN_LOGICAL: f32 = 8.0;
+
+const APP_ACTIVE_OPACITY: f32 = 0.0;
+const DESKTOP_OPACITY: f32 = 1.0;
+
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+const SNAP_EDGE_THRESHOLD_PX: f32 = 100.0;
+
+fn detect_nearest_edge(cx: f32, cy: f32, mon_w: f32, mon_h: f32, threshold: f32) -> Option<DockEdge> {
+    let candidates = [
+        (DockEdge::Top, cy.max(0.0)),
+        (DockEdge::Bottom, (mon_h - cy).max(0.0)),
+        (DockEdge::Left, cx.max(0.0)),
+        (DockEdge::Right, (mon_w - cx).max(0.0)),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|(_, dist)| *dist <= threshold)
+        .map(|(edge, _)| edge)
+}
+
+const SPRING_STIFFNESS: f32 = 320.0;
+const SPRING_DAMPING: f32 = 26.0;
+const FRAME_DT: f32 = 1.0 / 60.0;
+
+const COLLAPSE_GRACE_MS: u64 = 280;
+const PAUSE_HIDE_DELAY_MS: u64 = 1800;
+const MIXER_POLL_MS: u64 = 1000;
+const EDGE_SENSOR_MS: u64 = 120;
+const EDGE_HALF_SPAN_LOGICAL: f32 = 110.0;
+const EDGE_THICKNESS_PX: i32 = 3;
+const EDGE_DWELL_TICKS: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Hidden,
+    Showing,
+    Visible,
+    Hiding,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DragSession {
+    start_cursor_x: f32,
+    start_cursor_y: f32,
+    start_win_x: f32,
+    start_win_y: f32,
+    moved: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeSession {
+    start_cursor_x: f32,
+    start_cursor_y: f32,
+    start_expanded_w: f32,
+    start_extra_h: f32,
+}
+
+struct SpringValue {
+    value: f32,
+    velocity: f32,
+    target: f32,
+}
+
+impl SpringValue {
+    fn new(initial: f32) -> Self {
+        Self {
+            value: initial,
+            velocity: 0.0,
+            target: initial,
+        }
+    }
+
+    fn snap(&mut self, val: f32) {
+        self.value = val;
+        self.target = val;
+        self.velocity = 0.0;
+    }
+
+    fn step(&mut self, dt: f32, eps_pos: f32, eps_vel: f32) -> bool {
+        let force = (self.target - self.value) * SPRING_STIFFNESS;
+        let damping = self.velocity * SPRING_DAMPING;
+        let accel = force - damping;
+        self.velocity += accel * dt;
+        self.value += self.velocity * dt;
+
+        if (self.target - self.value).abs() < eps_pos && self.velocity.abs() < eps_vel {
+            self.value = self.target;
+            self.velocity = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct IslandState {
+    hwnd: Option<HWND>,
+    backdrop: BackdropKind,
+    backdrop_enabled: bool,
+    scale_factor: f32,
+    use_pill_region: bool,
+    corner_radius: f32,
+
+    cfg: AppConfig,
+    visibility: Visibility,
+    is_playing: bool,
+    app_in_foreground: bool,
+    expanded: bool,
+    pinned: bool,
+    hovered: bool,
+    device_menu_open: bool,
+    selected_device_id: String,
+    device_count: usize,
+    app_count: usize,
+    pinned_count: usize,
+    last_apps: Vec<AppSessionSnapshot>,
+    edge_dwell_ticks: u8,
+
+    drag: Option<DragSession>,
+    resize: Option<ResizeSession>,
+
+    progress: SpringValue,
+    width: SpringValue,
+    height: SpringValue,
+    x_pos: SpringValue,
+    y_pos: SpringValue,
+    opacity: SpringValue,
+    chrome_opacity: SpringValue,
+
+    anim_timer: Timer,
+    collapse_timer: Timer,
+    pause_hide_timer: Timer,
+    mixer_poll_timer: Timer,
+    edge_sensor_timer: Timer,
+}
+
+impl IslandState {
+    fn new(cfg: AppConfig) -> Self {
+        let (cw, ch) = Self::collapsed_size(&cfg);
+        Self {
+            hwnd: None,
+            backdrop: BackdropKind::Win11Acrylic,
+            backdrop_enabled: true,
+            scale_factor: 1.0,
+            use_pill_region: false,
+            corner_radius: 8.0,
+
+            cfg,
+            visibility: Visibility::Hidden,
+            is_playing: false,
+            app_in_foreground: false,
+            expanded: false,
+            pinned: false,
+            hovered: false,
+            device_menu_open: false,
+            selected_device_id: String::new(),
+            device_count: 0,
+            app_count: 0,
+            pinned_count: 0,
+            last_apps: Vec::new(),
+            edge_dwell_ticks: 0,
+
+            drag: None,
+            resize: None,
+
+            progress: SpringValue::new(0.0),
+            width: SpringValue::new(cw),
+            height: SpringValue::new(ch),
+            x_pos: SpringValue::new(0.0),
+            y_pos: SpringValue::new(EDGE_MARGIN_LOGICAL),
+            opacity: SpringValue::new(0.0),
+            chrome_opacity: SpringValue::new(1.0),
+
+            anim_timer: Timer::default(),
+            collapse_timer: Timer::default(),
+            pause_hide_timer: Timer::default(),
+            mixer_poll_timer: Timer::default(),
+            edge_sensor_timer: Timer::default(),
+        }
+    }
+
+    fn collapsed_size(cfg: &AppConfig) -> (f32, f32) {
+        if cfg.dock_edge.is_vertical() {
+            (VPILL_W, VPILL_H)
+        } else {
+            let ratio = cfg.expanded_w / DEFAULT_EXPANDED_W;
+            ((COLLAPSED_BASE_W * ratio).clamp(190.0, 360.0), COLLAPSED_H)
+        }
+    }
+
+    fn target_expanded_h(&self) -> f32 {
+        let mut h = 226.0; // header + divider + device row + master + mic row + mixer header + paddings
+        if self.device_menu_open {
+            h += (self.device_count.min(5) as f32) * 26.0;
+        }
+        if self.cfg.mixer_open {
+            h += if self.app_count == 0 {
+                36.0
+            } else {
+                (self.app_count.min(6) as f32) * 32.0 + 4.0
+            };
+        } else if self.pinned_count > 0 {
+            h += (self.pinned_count.min(6) as f32) * 32.0;
+        }
+        (h + self.cfg.extra_h).max(210.0)
+    }
+
+    fn target_size(&self) -> (f32, f32) {
+        if self.expanded {
+            (self.cfg.expanded_w, self.target_expanded_h())
+        } else {
+            Self::collapsed_size(&self.cfg)
+        }
+    }
+
+    fn visible_anchor(&self, target_w: f32, target_h: f32) -> (f32, f32) {
+        let (mon_w, mon_h) = window::primary_monitor_logical_size(self.scale_factor);
+        let default_x = match self.cfg.dock_edge {
+            DockEdge::Top | DockEdge::Bottom => (mon_w - target_w) / 2.0,
+            DockEdge::Left => EDGE_MARGIN_LOGICAL,
+            DockEdge::Right => (mon_w - target_w - EDGE_MARGIN_LOGICAL).max(0.0),
+        };
+        let default_y = match self.cfg.dock_edge {
+            DockEdge::Top => EDGE_MARGIN_LOGICAL,
+            DockEdge::Bottom => (mon_h - target_h - EDGE_MARGIN_LOGICAL).max(0.0),
+            DockEdge::Left | DockEdge::Right => (mon_h - target_h) / 2.0,
+        };
+
+        // Для вертикального дока (Left/Right) всегда прижимаем к боковому краю;
+        // для горизонтального (Top/Bottom) всегда прижимаем к верхнему/нижнему краю.
+        match self.cfg.dock_edge {
+            DockEdge::Top | DockEdge::Bottom => {
+                let x = self
+                    .cfg
+                    .custom_x
+                    .unwrap_or(default_x)
+                    .clamp(0.0, (mon_w - target_w).max(0.0));
+                (x, default_y)
+            }
+            DockEdge::Left | DockEdge::Right => {
+                let y = self
+                    .cfg
+                    .custom_y
+                    .unwrap_or(default_y)
+                    .clamp(0.0, (mon_h - target_h).max(0.0));
+                (default_x, y)
+            }
+        }
+    }
+
+    fn hidden_pos(&self, w: f32, h: f32) -> (f32, f32) {
+        let (mon_w, mon_h) = window::primary_monitor_logical_size(self.scale_factor);
+        let (ax, ay) = self.visible_anchor(w, h);
+        match self.cfg.dock_edge {
+            DockEdge::Top => (ax, -h - 12.0),
+            DockEdge::Bottom => (ax, mon_h + 12.0),
+            DockEdge::Left => (-w - 12.0, ay),
+            DockEdge::Right => (mon_w + 12.0, ay),
+        }
+    }
+
+    fn edge_center_along(&self) -> Option<f32> {
+        let (cw, ch) = Self::collapsed_size(&self.cfg);
+        match self.cfg.dock_edge {
+            DockEdge::Top | DockEdge::Bottom => self.cfg.custom_x.map(|x| x + cw / 2.0),
+            DockEdge::Left | DockEdge::Right => self.cfg.custom_y.map(|y| y + ch / 2.0),
+        }
+    }
+
+    fn target_chrome_opacity(&self) -> f32 {
+        // Для вертикальной пилюли (Left/Right) оставляем фон читаемым.
+        // Для горизонтальной пилюли поверх любой программы остаётся только название трека.
+        if self.app_in_foreground
+            && !self.hovered
+            && !self.expanded
+            && !self.cfg.dock_edge.is_vertical()
+            && self.drag.is_none()
+            && self.resize.is_none()
+        {
+            APP_ACTIVE_OPACITY
+        } else {
+            DESKTOP_OPACITY
+        }
+    }
+
+    fn apply_geometry(&mut self, ui: &IslandWindow) {
+        let clamped_w = self.width.value.max(VPILL_W * 0.9);
+        let clamped_h = self.height.value.max(COLLAPSED_H * 0.9);
+        let clamped_progress = self.progress.value.clamp(0.0, 1.0);
+        let clamped_opacity = self.opacity.value.clamp(0.0, 1.0);
+        let clamped_chrome = self.chrome_opacity.value.clamp(0.0, 1.0);
+
+        ui.set_island_width(clamped_w);
+        ui.set_island_height(clamped_h);
+        ui.set_expand_progress(clamped_progress);
+        ui.set_corner_radius(self.corner_radius);
+        ui.set_island_opacity(clamped_opacity);
+        ui.set_chrome_opacity(clamped_chrome);
+        ui.set_position_locked(self.cfg.locked);
+        ui.set_is_vertical_pill(self.cfg.dock_edge.is_vertical());
+        ui.set_dock_edge_idx(self.cfg.dock_edge.to_index());
+        ui.set_mixer_open(self.cfg.mixer_open);
+        ui.set_device_menu_open(self.device_menu_open);
+
+        if let Some(hwnd) = self.hwnd {
+            let want_backdrop = clamped_opacity > 0.02 && clamped_chrome > 0.02;
+            if want_backdrop != self.backdrop_enabled {
+                self.backdrop_enabled = want_backdrop;
+                window::set_backdrop_enabled(hwnd, self.backdrop, want_backdrop);
+            }
+
+            window::position_and_resize_at(
+                hwnd,
+                Some(self.x_pos.value),
+                self.y_pos.value,
+                clamped_w,
+                clamped_h,
+                self.scale_factor,
+                self.use_pill_region,
+                self.corner_radius,
+            );
+        }
+    }
+
+    fn update_targets(&mut self) {
+        let (tw, th) = self.target_size();
+        self.progress.target = if self.expanded { 1.0 } else { 0.0 };
+        self.width.target = tw;
+        self.height.target = th;
+
+        match self.visibility {
+            Visibility::Hidden | Visibility::Hiding => {
+                let (hx, hy) = self.hidden_pos(tw, th);
+                self.x_pos.target = hx;
+                self.y_pos.target = hy;
+                self.opacity.target = 0.0;
+                self.chrome_opacity.target = 0.0;
+            }
+            Visibility::Showing | Visibility::Visible => {
+                let (ax, ay) = self.visible_anchor(tw, th);
+                self.x_pos.target = ax;
+                self.y_pos.target = ay;
+                self.opacity.target = DESKTOP_OPACITY;
+                self.chrome_opacity.target = self.target_chrome_opacity();
+            }
+        }
+    }
+}
+
+struct UiHandles {
+    state: Rc<RefCell<IslandState>>,
+    apps_model: Rc<VecModel<AudioAppItem>>,
+    pinned_apps_model: Rc<VecModel<AudioAppItem>>,
+    devices_model: Rc<VecModel<AudioDeviceItem>>,
+    mixer_ctrl: Arc<MixerController>,
+    tray: Option<TrayHandles>,
+}
+
+thread_local! {
+    static UI_HANDLES: RefCell<Option<UiHandles>> = const { RefCell::new(None) };
+}
+
+fn sync_mixer_poll_timer(state: &Rc<RefCell<IslandState>>) {
+    let should_poll = {
+        let st = state.borrow();
+        st.expanded && matches!(st.visibility, Visibility::Visible | Visibility::Showing)
+    };
+
+    if should_poll {
+        if let Some(mx) =
+            UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Arc::clone(&h.mixer_ctrl)))
+        {
+            mx.refresh_now();
+        }
+        state
+            .borrow()
+            .mixer_poll_timer
+            .start(TimerMode::Repeated, Duration::from_millis(MIXER_POLL_MS), || {
+                if let Some(mx) = UI_HANDLES
+                    .with(|cell| cell.borrow().as_ref().map(|h| Arc::clone(&h.mixer_ctrl)))
+                {
+                    mx.refresh_now();
+                }
+            });
+    } else {
+        state.borrow().mixer_poll_timer.stop();
+    }
+}
+
+fn start_edge_sensor(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui_weak.clone();
+
+    state.borrow().edge_sensor_timer.start(
+        TimerMode::Repeated,
+        Duration::from_millis(EDGE_SENSOR_MS),
+        move || {
+            let trigger = {
+                let mut st = state_cb.borrow_mut();
+                if st.visibility != Visibility::Hidden || st.hwnd.is_none() {
+                    st.edge_dwell_ticks = 0;
+                    st.edge_sensor_timer.stop();
+                    return;
+                }
+
+                if window::is_cursor_in_dock_edge(
+                    st.cfg.dock_edge,
+                    st.edge_center_along(),
+                    EDGE_HALF_SPAN_LOGICAL,
+                    EDGE_THICKNESS_PX,
+                    st.scale_factor,
+                ) {
+                    st.edge_dwell_ticks = st.edge_dwell_ticks.saturating_add(1);
+                    if st.edge_dwell_ticks >= EDGE_DWELL_TICKS {
+                        st.edge_dwell_ticks = 0;
+                        st.edge_sensor_timer.stop();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    st.edge_dwell_ticks = 0;
+                    false
+                }
+            };
+
+            if trigger {
+                reveal_island(&state_cb, &ui_cb, true, false);
+            }
+        },
+    );
+}
+
+fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui_weak.clone();
+
+    state
+        .borrow()
+        .anim_timer
+        .start(TimerMode::Repeated, Duration::from_millis(16), move || {
+            let Some(ui) = ui_cb.upgrade() else {
+                return;
+            };
+
+            let became_hidden = {
+                let mut st = state_cb.borrow_mut();
+
+                let p_done = st.progress.step(FRAME_DT, 0.002, 0.01);
+                let w_done = st.width.step(FRAME_DT, 0.25, 0.5);
+                let h_done = st.height.step(FRAME_DT, 0.25, 0.5);
+                let x_done = st.x_pos.step(FRAME_DT, 0.25, 0.5);
+                let y_done = st.y_pos.step(FRAME_DT, 0.25, 0.5);
+                let o_done = st.opacity.step(FRAME_DT, 0.008, 0.02);
+                let c_done = st.chrome_opacity.step(FRAME_DT, 0.008, 0.02);
+
+                st.apply_geometry(&ui);
+
+                if p_done && w_done && h_done && x_done && y_done && o_done && c_done {
+                    st.anim_timer.stop();
+                    match st.visibility {
+                        Visibility::Showing => {
+                            st.visibility = Visibility::Visible;
+                            false
+                        }
+                        Visibility::Hiding => {
+                            st.visibility = Visibility::Hidden;
+                            st.mixer_poll_timer.stop();
+                            if let Some(hwnd) = st.hwnd {
+                                window::hide_window(hwnd);
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            };
+
+            if became_hidden {
+                start_edge_sensor(&state_cb, &ui_cb);
+            }
+        });
+}
+
+fn refresh_foreground_state(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        let Some(hwnd) = st.hwnd else {
+            return;
+        };
+        let active = window::is_foreground_app_active(hwnd);
+        if st.app_in_foreground == active {
+            return;
+        }
+        st.app_in_foreground = active;
+        if matches!(st.visibility, Visibility::Visible | Visibility::Showing) {
+            st.update_targets();
+            true
+        } else {
+            false
+        }
+    };
+
+    if changed {
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn reveal_island(
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    expand_on_show: bool,
+    pin: bool,
+) {
+    {
+        let mut st = state.borrow_mut();
+        st.pause_hide_timer.stop();
+        st.collapse_timer.stop();
+        st.edge_sensor_timer.stop();
+        st.edge_dwell_ticks = 0;
+
+        if let Some(hwnd) = st.hwnd {
+            st.app_in_foreground = window::is_foreground_app_active(hwnd);
+        }
+
+        let ui_opt = ui_weak.upgrade();
+        if st.visibility == Visibility::Hidden {
+            let (cw, ch) = IslandState::collapsed_size(&st.cfg);
+            let (hx, hy) = st.hidden_pos(cw, ch);
+            st.width.snap(cw);
+            st.height.snap(ch);
+            st.x_pos.snap(hx);
+            st.y_pos.snap(hy);
+            st.opacity.snap(0.0);
+            st.chrome_opacity.snap(0.0);
+            if let Some(ui) = ui_opt.as_ref() {
+                st.apply_geometry(ui);
+            }
+            if let Some(hwnd) = st.hwnd {
+                window::show_window_no_activate(hwnd);
+            }
+        }
+
+        st.visibility = Visibility::Showing;
+        if expand_on_show {
+            st.expanded = true;
+            if let Some(ui) = ui_opt.as_ref() {
+                ui.set_expanded(true);
+            }
+        }
+        if pin {
+            st.pinned = true;
+        }
+        st.update_targets();
+    }
+
+    sync_mixer_poll_timer(state);
+    ensure_spring_running(state, ui_weak);
+}
+
+fn start_hiding(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let should_animate = {
+        let mut st = state.borrow_mut();
+        st.pause_hide_timer.stop();
+        st.collapse_timer.stop();
+        st.mixer_poll_timer.stop();
+
+        if st.drag.is_some()
+            || st.resize.is_some()
+            || matches!(st.visibility, Visibility::Hidden | Visibility::Hiding)
+        {
+            return;
+        }
+
+        st.pinned = false;
+        st.hovered = false;
+        st.expanded = false;
+        st.device_menu_open = false;
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_expanded(false);
+            ui.set_device_menu_open(false);
+        }
+        st.visibility = Visibility::Hiding;
+        st.update_targets();
+        true
+    };
+
+    if should_animate {
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn schedule_pause_hide(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui_weak.clone();
+
+    let st = state.borrow();
+    // Автоскрытие при паузе работает только у верхнего края (чтобы не перекрывать вкладки браузера)
+    // и не срабатывает, когда позиция закреплена пользователем или вынесена на боковой/нижний край.
+    if st.is_playing
+        || st.hovered
+        || st.pinned
+        || st.expanded
+        || st.cfg.locked
+        || st.cfg.dock_edge != DockEdge::Top
+        || st.drag.is_some()
+        || st.resize.is_some()
+        || matches!(st.visibility, Visibility::Hidden | Visibility::Hiding)
+    {
+        return;
+    }
+
+    st.pause_hide_timer.start(
+        TimerMode::SingleShot,
+        Duration::from_millis(PAUSE_HIDE_DELAY_MS),
+        move || {
+            let should_hide = {
+                let st = state_cb.borrow();
+                !st.is_playing
+                    && !st.hovered
+                    && !st.pinned
+                    && !st.expanded
+                    && !st.cfg.locked
+                    && st.cfg.dock_edge == DockEdge::Top
+                    && st.drag.is_none()
+                    && st.resize.is_none()
+                    && matches!(st.visibility, Visibility::Visible | Visibility::Showing)
+            };
+            if should_hide {
+                start_hiding(&state_cb, &ui_cb);
+            }
+        },
+    );
+}
+
+fn set_expanded(
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    expanded: bool,
+) {
+    let should_animate = {
+        let mut st = state.borrow_mut();
+        st.collapse_timer.stop();
+        if expanded {
+            st.pause_hide_timer.stop();
+        }
+        if st.expanded == expanded {
+            return;
+        }
+        st.expanded = expanded;
+        if !expanded {
+            st.device_menu_open = false;
+        }
+        st.update_targets();
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_expanded(expanded);
+            if !expanded {
+                ui.set_device_menu_open(false);
+            }
+        }
+        true
+    };
+
+    if should_animate {
+        sync_mixer_poll_timer(state);
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn toggle_manual_visibility(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    enum Action {
+        RevealExpandedPinned,
+        ExpandPinned,
+        Hide,
+        Collapse,
+    }
+
+    let action = {
+        let st = state.borrow();
+        match st.visibility {
+            Visibility::Hidden | Visibility::Hiding => Action::RevealExpandedPinned,
+            Visibility::Visible | Visibility::Showing if !st.expanded => Action::ExpandPinned,
+            Visibility::Visible | Visibility::Showing if !st.is_playing => Action::Hide,
+            Visibility::Visible | Visibility::Showing => Action::Collapse,
+        }
+    };
+
+    match action {
+        Action::RevealExpandedPinned => reveal_island(state, ui_weak, true, true),
+        Action::ExpandPinned => {
+            state.borrow_mut().pinned = true;
+            set_expanded(state, ui_weak, true);
+        }
+        Action::Hide => start_hiding(state, ui_weak),
+        Action::Collapse => {
+            state.borrow_mut().pinned = false;
+            set_expanded(state, ui_weak, false);
+        }
+    }
+}
+
+fn set_dock_edge(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, edge: DockEdge) {
+    let was_hidden = {
+        let mut st = state.borrow_mut();
+        st.cfg.dock_edge = edge;
+        st.cfg.custom_x = None;
+        st.cfg.custom_y = None;
+        st.cfg.save();
+        st.update_targets();
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_dock_edge_idx(edge.to_index());
+            ui.set_is_vertical_pill(edge.is_vertical());
+        }
+        st.visibility == Visibility::Hidden
+    };
+
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.set_dock_edge_checked(edge);
+        }
+    });
+
+    if was_hidden {
+        start_edge_sensor(state, ui_weak);
+    } else {
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn set_position_locked(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, locked: bool) {
+    {
+        let mut st = state.borrow_mut();
+        st.cfg.locked = locked;
+        if locked {
+            st.drag = None;
+            st.resize = None;
+        }
+        st.cfg.save();
+    }
+
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_position_locked(locked);
+    }
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.lock_item.set_checked(locked);
+        }
+    });
+}
+
+fn reset_layout(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    {
+        let mut st = state.borrow_mut();
+        st.drag = None;
+        st.resize = None;
+        st.cfg.reset();
+        st.update_targets();
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_position_locked(false);
+            ui.set_dock_edge_idx(DockEdge::Top.to_index());
+            ui.set_is_vertical_pill(false);
+            ui.set_mixer_open(false);
+        }
+    }
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.lock_item.set_checked(false);
+            tray.set_dock_edge_checked(DockEdge::Top);
+        }
+    });
+    reveal_island(state, ui_weak, true, true);
+}
+
+fn sync_apps_model(model: &Rc<VecModel<AudioAppItem>>, items: Vec<AudioAppItem>) {
+    let valid_pids: HashSet<i32> = items.iter().map(|i| i.pid).collect();
+
+    let mut i = model.row_count();
+    while i > 0 {
+        i -= 1;
+        if let Some(existing) = model.row_data(i) {
+            if !valid_pids.contains(&existing.pid) {
+                model.remove(i);
+            }
+        }
+    }
+
+    let expected_len = items.len();
+    for (target_idx, next) in items.into_iter().enumerate() {
+        let found_idx = (target_idx..model.row_count()).find(|&idx| {
+            model
+                .row_data(idx)
+                .is_some_and(|existing| existing.pid == next.pid)
+        });
+
+        match found_idx {
+            Some(cur_idx) if cur_idx == target_idx => {
+                if let Some(existing) = model.row_data(cur_idx) {
+                    let changed = existing.name != next.name
+                        || existing.muted != next.muted
+                        || existing.active != next.active
+                        || existing.pinned != next.pinned
+                        || (existing.volume - next.volume).abs() >= 0.002;
+                    if changed {
+                        model.set_row_data(cur_idx, next);
+                    }
+                }
+            }
+            Some(cur_idx) => {
+                model.remove(cur_idx);
+                model.insert(target_idx, next);
+            }
+            None => {
+                model.insert(target_idx, next);
+            }
+        }
+    }
+
+    while model.row_count() > expected_len {
+        model.remove(model.row_count() - 1);
+    }
+}
+
+fn sync_devices_model(model: &Rc<VecModel<AudioDeviceItem>>, items: Vec<AudioDeviceItem>) {
+    let expected = items.len();
+    for (idx, next) in items.into_iter().enumerate() {
+        if idx < model.row_count() {
+            if let Some(existing) = model.row_data(idx) {
+                if existing.id != next.id
+                    || existing.name != next.name
+                    || existing.is_default != next.is_default
+                    || existing.selected != next.selected
+                {
+                    model.set_row_data(idx, next);
+                }
+            }
+        } else {
+            model.insert(idx, next);
+        }
+    }
+    while model.row_count() > expected {
+        model.remove(model.row_count() - 1);
+    }
+}
+
+fn rebuild_app_models(
+    state: &Rc<RefCell<IslandState>>,
+    apps_model: &Rc<VecModel<AudioAppItem>>,
+    pinned_model: &Rc<VecModel<AudioAppItem>>,
+    ui_weak: &Weak<IslandWindow>,
+) {
+    let (all_items, pinned_items, need_resize) = {
+        let mut st = state.borrow_mut();
+        let mut all: Vec<AudioAppItem> = st
+            .last_apps
+            .iter()
+            .map(|app| AudioAppItem {
+                pid: app.pid as i32,
+                name: app.name.clone().into(),
+                volume: app.volume,
+                muted: app.muted,
+                active: app.active,
+                pinned: st.cfg.is_app_pinned(&app.name),
+            })
+            .collect();
+
+        // Закреплённые приложения всегда сверху, затем активные, затем по имени.
+        all.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.active.cmp(&a.active))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+
+        let pinned: Vec<AudioAppItem> = all.iter().filter(|a| a.pinned).cloned().collect();
+
+        let prev_count = st.app_count;
+        let prev_pinned = st.pinned_count;
+        st.app_count = all.len();
+        st.pinned_count = pinned.len();
+
+        let resize = if prev_count != st.app_count || prev_pinned != st.pinned_count {
+            st.update_targets();
+            st.expanded
+                && st.resize.is_none()
+                && matches!(st.visibility, Visibility::Visible | Visibility::Showing)
+        } else {
+            false
+        };
+
+        (all, pinned, resize)
+    };
+
+    sync_apps_model(apps_model, all_items);
+    sync_apps_model(pinned_model, pinned_items);
+
+    if need_resize {
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn apply_media_update(
+    ui: &IslandWindow,
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    update: MediaUpdate,
+) {
+    ui.set_has_media(update.has_media);
+    ui.set_track_title(update.title.into());
+    ui.set_track_artist(update.artist.into());
+    ui.set_is_playing(update.is_playing);
+
+    match update.cover {
+        CoverUpdate::Keep => {}
+        CoverUpdate::Clear => {
+            ui.set_has_cover(false);
+        }
+        CoverUpdate::Set(art) => {
+            let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                &art.rgba,
+                art.width,
+                art.height,
+            );
+            ui.set_cover_art(Image::from_rgba8(buf));
+            ui.set_has_cover(true);
+        }
+    }
+
+    let (became_playing, should_schedule_hide) = {
+        let mut st = state.borrow_mut();
+        st.is_playing = update.is_playing;
+        if update.is_playing {
+            st.pause_hide_timer.stop();
+            (
+                matches!(st.visibility, Visibility::Hidden | Visibility::Hiding),
+                false,
+            )
+        } else {
+            (false, true)
+        }
+    };
+
+    if became_playing {
+        reveal_island(state, ui_weak, false, false);
+    } else if should_schedule_hide {
+        schedule_pause_hide(state, ui_weak);
+    }
+}
+
+fn apply_mixer_update(
+    ui: &IslandWindow,
+    apps_model: &Rc<VecModel<AudioAppItem>>,
+    pinned_model: &Rc<VecModel<AudioAppItem>>,
+    devices_model: &Rc<VecModel<AudioDeviceItem>>,
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    snap: MixerSnapshot,
+) {
+    ui.set_master_volume(snap.master_volume);
+    ui.set_master_muted(snap.master_muted);
+    ui.set_has_mic(snap.has_mic);
+    ui.set_mic_volume(snap.mic_volume);
+    ui.set_mic_muted(snap.mic_muted);
+    ui.set_selected_device_name(snap.selected_device_name.clone().into());
+
+    let dev_items: Vec<AudioDeviceItem> = snap
+        .devices
+        .iter()
+        .map(|d| AudioDeviceItem {
+            id: d.id.clone().into(),
+            name: d.name.clone().into(),
+            is_default: d.is_default,
+            selected: d.id == snap.selected_device_id,
+        })
+        .collect();
+    sync_devices_model(devices_model, dev_items);
+
+    {
+        let mut st = state.borrow_mut();
+        st.selected_device_id = snap.selected_device_id;
+        st.device_count = snap.devices.len();
+        st.last_apps = snap.apps;
+    }
+
+    rebuild_app_models(state, apps_model, pinned_model, ui_weak);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .select()?;
+
+    let ui = IslandWindow::new()?;
+    let ui_weak = ui.as_weak();
+
+    let apps_model = Rc::new(VecModel::<AudioAppItem>::default());
+    let pinned_apps_model = Rc::new(VecModel::<AudioAppItem>::default());
+    let devices_model = Rc::new(VecModel::<AudioDeviceItem>::default());
+    ui.set_audio_apps(apps_model.clone().into());
+    ui.set_pinned_apps(pinned_apps_model.clone().into());
+    ui.set_audio_devices(devices_model.clone().into());
+
+    let loaded_cfg = AppConfig::load();
+    let initial_locked = loaded_cfg.locked;
+    let initial_edge = loaded_cfg.dock_edge;
+    ui.set_position_locked(initial_locked);
+    ui.set_dock_edge_idx(initial_edge.to_index());
+    ui.set_is_vertical_pill(initial_edge.is_vertical());
+    ui.set_mixer_open(loaded_cfg.mixer_open);
+
+    let state = Rc::new(RefCell::new(IslandState::new(loaded_cfg)));
+
+    // --- Системный трей ---
+    let initial_autostart = autostart::is_enabled();
+    let ui_tray = ui_weak.clone();
+    let tray_handles = tray::init_tray(initial_autostart, initial_locked, initial_edge, move |action| {
+        match action {
+            TrayAction::ToggleVisibility => {
+                let ui_cb = ui_tray.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(st) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        toggle_manual_visibility(&st, &ui_cb);
+                    }
+                });
+            }
+            TrayAction::SetDockEdge(edge) => {
+                let ui_cb = ui_tray.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(st) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        set_dock_edge(&st, &ui_cb, edge);
+                    }
+                });
+            }
+            TrayAction::ToggleLock => {
+                let ui_cb = ui_tray.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(st) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        let next = !st.borrow().cfg.locked;
+                        set_position_locked(&st, &ui_cb, next);
+                    }
+                });
+            }
+            TrayAction::ResetLayout => {
+                let ui_cb = ui_tray.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(st) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        reset_layout(&st, &ui_cb);
+                    }
+                });
+            }
+            TrayAction::ToggleAutostart => {
+                let next = !autostart::is_enabled();
+                let _ = autostart::set_enabled(next);
+                let actual = autostart::is_enabled();
+                let _ = slint::invoke_from_event_loop(move || {
+                    UI_HANDLES.with(|cell| {
+                        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                            tray.autostart_item.set_checked(actual);
+                        }
+                    });
+                });
+            }
+            TrayAction::Quit => {
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+            }
+        }
+    })
+    .ok();
+
+    // --- Event-driven GSMTC медиаконтроллер ---
+    let ui_media = ui_weak.clone();
+    let media_ctrl = Arc::new(MediaController::start(move |update| {
+        let ui_cb = ui_media.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_cb.upgrade() else {
+                return;
+            };
+            if let Some(st) =
+                UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+            {
+                apply_media_update(&ui, &st, &ui_cb, update);
+            }
+        });
+    }));
+
+    // --- Динамический event-driven Core Audio микшер ---
+    let ui_mixer = ui_weak.clone();
+    let mixer_ctrl = Arc::new(MixerController::start(move |snap| {
+        let ui_cb = ui_mixer.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_cb.upgrade() else {
+                return;
+            };
+            let handles = UI_HANDLES.with(|cell| {
+                cell.borrow().as_ref().map(|h| {
+                    (
+                        Rc::clone(&h.apps_model),
+                        Rc::clone(&h.pinned_apps_model),
+                        Rc::clone(&h.devices_model),
+                        Rc::clone(&h.state),
+                    )
+                })
+            });
+            if let Some((apps_m, pinned_m, dev_m, state_cb)) = handles {
+                apply_mixer_update(&ui, &apps_m, &pinned_m, &dev_m, &state_cb, &ui_cb, snap);
+            }
+        });
+    }));
+
+    UI_HANDLES.with(|cell| {
+        *cell.borrow_mut() = Some(UiHandles {
+            state: Rc::clone(&state),
+            apps_model: Rc::clone(&apps_model),
+            pinned_apps_model: Rc::clone(&pinned_apps_model),
+            devices_model: Rc::clone(&devices_model),
+            mixer_ctrl: Arc::clone(&mixer_ctrl),
+            tray: tray_handles,
+        });
+    });
+
+    // --- Колбэки UI ---
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_toggle_expand(move || {
+            let (is_expanded, is_playing) = {
+                let s = st.borrow();
+                (s.expanded, s.is_playing)
+            };
+            if is_expanded {
+                st.borrow_mut().pinned = false;
+                if is_playing {
+                    set_expanded(&st, &ui_cb, false);
+                } else {
+                    start_hiding(&st, &ui_cb);
+                }
+            } else {
+                st.borrow_mut().pinned = true;
+                set_expanded(&st, &ui_cb, true);
+            }
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_toggle_lock(move || {
+            let next = !st.borrow().cfg.locked;
+            set_position_locked(&st, &ui_cb, next);
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_set_dock_edge(move |idx| {
+            set_dock_edge(&st, &ui_cb, DockEdge::from_index(idx));
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_toggle_device_menu(move || {
+            let open = {
+                let mut s = st.borrow_mut();
+                s.device_menu_open = !s.device_menu_open;
+                s.update_targets();
+                s.device_menu_open
+            };
+            if let Some(ui) = ui_cb.upgrade() {
+                ui.set_device_menu_open(open);
+            }
+            ensure_spring_running(&st, &ui_cb);
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_select_audio_device(move |dev_id| {
+            {
+                let mut s = st.borrow_mut();
+                s.device_menu_open = false;
+                s.update_targets();
+            }
+            if let Some(ui) = ui_cb.upgrade() {
+                ui.set_device_menu_open(false);
+            }
+            mx.select_device(dev_id.to_string());
+            ensure_spring_running(&st, &ui_cb);
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_toggle_mixer_open(move || {
+            let open = {
+                let mut s = st.borrow_mut();
+                s.cfg.mixer_open = !s.cfg.mixer_open;
+                s.cfg.save();
+                s.update_targets();
+                s.cfg.mixer_open
+            };
+            if let Some(ui) = ui_cb.upgrade() {
+                ui.set_mixer_open(open);
+            }
+            ensure_spring_running(&st, &ui_cb);
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        let apps_m = Rc::clone(&apps_model);
+        let pinned_m = Rc::clone(&pinned_apps_model);
+        ui.on_app_pin_toggled(move |name| {
+            st.borrow_mut().cfg.toggle_app_pin(&name);
+            rebuild_app_models(&st, &apps_m, &pinned_m, &ui_cb);
+        });
+    }
+
+    // --- Перетаскивание ---
+    {
+        let st = Rc::clone(&state);
+        ui.on_drag_started(move || {
+            let mut s = st.borrow_mut();
+            if s.cfg.locked {
+                if let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) {
+                    s.drag = Some(DragSession {
+                        start_cursor_x: cx,
+                        start_cursor_y: cy,
+                        start_win_x: s.x_pos.value,
+                        start_win_y: s.y_pos.value,
+                        moved: false,
+                    });
+                }
+                return;
+            }
+            s.pause_hide_timer.stop();
+            s.collapse_timer.stop();
+            s.anim_timer.stop();
+
+            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+                return;
+            };
+            s.drag = Some(DragSession {
+                start_cursor_x: cx,
+                start_cursor_y: cy,
+                start_win_x: s.x_pos.value,
+                start_win_y: s.y_pos.value,
+                moved: false,
+            });
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_drag_moved(move || {
+            let Some(ui) = ui_cb.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            if s.cfg.locked {
+                return;
+            }
+            let Some(mut drag) = s.drag else {
+                return;
+            };
+            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+                return;
+            };
+
+            let dx = cx - drag.start_cursor_x;
+            let dy = cy - drag.start_cursor_y;
+            if !drag.moved && dx.hypot(dy) < DRAG_THRESHOLD_PX {
+                return;
+            }
+            drag.moved = true;
+            s.drag = Some(drag);
+
+            let (mon_w, mon_h) = window::primary_monitor_logical_size(s.scale_factor);
+
+            // Автоматически определяем и сразу переключаем сторону экрана во время перетаскивания.
+            let mut switched_edge = None;
+            if let Some(near_edge) = detect_nearest_edge(cx, cy, mon_w, mon_h, SNAP_EDGE_THRESHOLD_PX) {
+                if near_edge != s.cfg.dock_edge {
+                    let was_vert = s.cfg.dock_edge.is_vertical();
+                    s.cfg.dock_edge = near_edge;
+                    switched_edge = Some(near_edge);
+
+                    if !s.expanded && was_vert != near_edge.is_vertical() {
+                        let (nw, nh) = IslandState::collapsed_size(&s.cfg);
+                        s.width.snap(nw);
+                        s.height.snap(nh);
+                        // Центрируем переориентированную пилюлю прямо под курсором, чтобы не прыгала.
+                        drag.start_win_x = cx - nw / 2.0 - dx;
+                        drag.start_win_y = cy - nh / 2.0 - dy;
+                        s.drag = Some(drag);
+                    }
+                }
+            }
+
+            let new_x = (drag.start_win_x + dx).clamp(0.0, (mon_w - s.width.value).max(0.0));
+            let new_y = (drag.start_win_y + dy).clamp(0.0, (mon_h - s.height.value).max(0.0));
+
+            s.cfg.custom_x = Some(new_x);
+            s.cfg.custom_y = Some(new_y);
+            s.x_pos.snap(new_x);
+            s.y_pos.snap(new_y);
+            s.opacity.snap(DESKTOP_OPACITY);
+            s.chrome_opacity.snap(DESKTOP_OPACITY);
+            s.apply_geometry(&ui);
+            drop(s);
+
+            if let Some(edge) = switched_edge {
+                UI_HANDLES.with(|cell| {
+                    if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                        tray.set_dock_edge_checked(edge);
+                    }
+                });
+            }
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_drag_ended(move || {
+            let (was_moved, is_expanded, is_locked, snapped_edge) = {
+                let mut s = st.borrow_mut();
+                let moved = s.drag.take().is_some_and(|d| d.moved);
+                let mut edge_to_sync = None;
+                if moved && !s.cfg.locked {
+                    let (mon_w, mon_h) = window::primary_monitor_logical_size(s.scale_factor);
+                    let cur_x = s.x_pos.value;
+                    let cur_y = s.y_pos.value;
+                    let center_x = cur_x + s.width.value / 2.0;
+                    let center_y = cur_y + s.height.value / 2.0;
+
+                    if let Some(near_edge) =
+                        detect_nearest_edge(center_x, center_y, mon_w, mon_h, 220.0)
+                    {
+                        s.cfg.dock_edge = near_edge;
+                        edge_to_sync = Some(near_edge);
+                        // Прижимаем островок ровно к выбранному краю, сохраняя позицию вдоль него.
+                        match near_edge {
+                            DockEdge::Top | DockEdge::Bottom => {
+                                s.cfg.custom_x = Some(cur_x);
+                                s.cfg.custom_y = None;
+                            }
+                            DockEdge::Left | DockEdge::Right => {
+                                s.cfg.custom_x = None;
+                                s.cfg.custom_y = Some(cur_y);
+                            }
+                        }
+                    } else {
+                        // Даже если отпустили в центре, обнуляем перпендикулярный сдвиг для текущего края.
+                        match s.cfg.dock_edge {
+                            DockEdge::Top | DockEdge::Bottom => {
+                                s.cfg.custom_x = Some(cur_x);
+                                s.cfg.custom_y = None;
+                            }
+                            DockEdge::Left | DockEdge::Right => {
+                                s.cfg.custom_x = None;
+                                s.cfg.custom_y = Some(cur_y);
+                            }
+                        }
+                    }
+                    s.update_targets();
+                    s.cfg.save();
+                }
+                (moved, s.expanded, s.cfg.locked, edge_to_sync)
+            };
+
+            if let Some(edge) = snapped_edge {
+                UI_HANDLES.with(|cell| {
+                    if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                        tray.set_dock_edge_checked(edge);
+                    }
+                });
+            }
+
+            if !was_moved && !is_expanded {
+                st.borrow_mut().pinned = true;
+                set_expanded(&st, &ui_cb, true);
+            } else if was_moved && !is_locked {
+                ensure_spring_running(&st, &ui_cb);
+            }
+        });
+    }
+
+    // --- Изменение размера (без ограничения по высоте) ---
+    {
+        let st = Rc::clone(&state);
+        ui.on_resize_started(move || {
+            let mut s = st.borrow_mut();
+            if s.cfg.locked || !s.expanded {
+                return;
+            }
+            s.pause_hide_timer.stop();
+            s.collapse_timer.stop();
+            s.anim_timer.stop();
+
+            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+                return;
+            };
+            s.resize = Some(ResizeSession {
+                start_cursor_x: cx,
+                start_cursor_y: cy,
+                start_expanded_w: s.cfg.expanded_w,
+                start_extra_h: s.cfg.extra_h,
+            });
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_resize_moved(move || {
+            let Some(ui) = ui_cb.upgrade() else {
+                return;
+            };
+            let mut s = st.borrow_mut();
+            let Some(resize) = s.resize else {
+                return;
+            };
+            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+                return;
+            };
+
+            let dx = cx - resize.start_cursor_x;
+            let dy = cy - resize.start_cursor_y;
+
+            let new_w = (resize.start_expanded_w + dx).clamp(MIN_EXPANDED_W, MAX_EXPANDED_W);
+            let new_extra_h = (resize.start_extra_h + dy).max(MIN_EXTRA_H);
+
+            s.cfg.expanded_w = new_w;
+            s.cfg.extra_h = new_extra_h;
+            s.width.snap(new_w);
+            let target_h = s.target_expanded_h();
+            s.height.snap(target_h);
+            s.opacity.snap(DESKTOP_OPACITY);
+            s.chrome_opacity.snap(DESKTOP_OPACITY);
+            s.apply_geometry(&ui);
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        ui.on_resize_ended(move || {
+            let mut s = st.borrow_mut();
+            if s.resize.take().is_some() {
+                s.cfg.save();
+                s.update_targets();
+            }
+        });
+    }
+
+    // --- Транспорт медиа и громкость ---
+    {
+        let m = Arc::clone(&media_ctrl);
+        ui.on_media_prev(move || m.previous());
+    }
+    {
+        let m = Arc::clone(&media_ctrl);
+        ui.on_media_play_pause(move || m.toggle_play_pause());
+    }
+    {
+        let m = Arc::clone(&media_ctrl);
+        ui.on_media_next(move || m.next());
+    }
+
+    {
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_master_volume_changed(move |vol| mx.set_master_volume(vol));
+    }
+    {
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_master_mute_toggled(move || mx.toggle_master_mute());
+    }
+    {
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_mic_volume_changed(move |vol| mx.set_mic_volume(vol));
+    }
+    {
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_mic_mute_toggled(move || mx.toggle_mic_mute());
+    }
+    {
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_app_volume_changed(move |pid, vol| {
+            if pid > 0 {
+                mx.set_app_volume(pid as u32, vol);
+            }
+        });
+    }
+    {
+        let mx = Arc::clone(&mixer_ctrl);
+        ui.on_app_mute_toggled(move |pid| {
+            if pid > 0 {
+                mx.toggle_app_mute(pid as u32);
+            }
+        });
+    }
+
+    // --- Настройка HWND и хуков ---
+    let ui_init = ui_weak.clone();
+    let state_init = Rc::clone(&state);
+    let fg_hooks_cell = Rc::new(RefCell::new(Vec::new()));
+    let fg_hooks_init = Rc::clone(&fg_hooks_cell);
+
+    slint::spawn_local(async move {
+        let Some(ui) = ui_init.upgrade() else {
+            return;
+        };
+
+        let mut start_hidden = false;
+        if let Ok(winit_win) = ui.window().winit_window().await {
+            if let Some(hwnd) = window::hwnd_from_winit(&winit_win) {
+                let ui_hotkey = ui_init.clone();
+                let backdrop = window::configure_island_window(hwnd, move || {
+                    let ui_cb = ui_hotkey.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            toggle_manual_visibility(&st, &ui_cb);
+                        }
+                    });
+                });
+
+                let ui_fg = ui_init.clone();
+                let hooks = window::install_foreground_hooks(move || {
+                    let ui_cb = ui_fg.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            refresh_foreground_state(&st, &ui_cb);
+                        }
+                    });
+                });
+                *fg_hooks_init.borrow_mut() = hooks;
+
+                let (use_pill_region, corner_radius) = match backdrop {
+                    BackdropKind::Win11Acrylic => (false, 8.0),
+                    BackdropKind::LegacyAcrylic => (true, 18.0),
+                };
+
+                let scale = winit_win.scale_factor() as f32;
+                let fg_active = window::is_foreground_app_active(hwnd);
+                {
+                    let mut st = state_init.borrow_mut();
+                    st.hwnd = Some(hwnd);
+                    st.backdrop = backdrop;
+                    st.backdrop_enabled = true;
+                    st.scale_factor = scale;
+                    st.use_pill_region = use_pill_region;
+                    st.corner_radius = corner_radius;
+                    st.app_in_foreground = fg_active;
+
+                    let (cw, ch) = IslandState::collapsed_size(&st.cfg);
+                    let (hx, hy) = st.hidden_pos(cw, ch);
+                    st.width.snap(cw);
+                    st.height.snap(ch);
+                    st.x_pos.snap(hx);
+                    st.y_pos.snap(hy);
+                    st.opacity.snap(0.0);
+                    st.chrome_opacity.snap(0.0);
+
+                    if st.is_playing || st.cfg.locked || st.cfg.dock_edge != DockEdge::Top {
+                        st.visibility = Visibility::Showing;
+                        st.update_targets();
+                        st.apply_geometry(&ui);
+                        window::show_window_no_activate(hwnd);
+                    } else {
+                        st.visibility = Visibility::Hidden;
+                        st.apply_geometry(&ui);
+                        window::hide_window(hwnd);
+                        start_hidden = true;
+                    }
+                }
+            }
+        }
+
+        if start_hidden {
+            start_edge_sensor(&state_init, &ui_init);
+        } else {
+            ensure_spring_running(&state_init, &ui_init);
+        }
+
+        let state_ev = Rc::clone(&state_init);
+        let ui_ev = ui_init.clone();
+        ui.window().on_winit_window_event(move |_win, event| {
+            match event {
+                WindowEvent::CursorEntered { .. } => {
+                    let should_expand = {
+                        let mut st = state_ev.borrow_mut();
+                        st.hovered = true;
+                        st.collapse_timer.stop();
+                        st.pause_hide_timer.stop();
+                        if matches!(st.visibility, Visibility::Visible | Visibility::Showing) {
+                            st.update_targets();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_expand {
+                        set_expanded(&state_ev, &ui_ev, true);
+                        ensure_spring_running(&state_ev, &ui_ev);
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    let (should_schedule, should_fade) = {
+                        let mut st = state_ev.borrow_mut();
+                        st.hovered = false;
+                        if st.drag.is_some() || st.resize.is_some() {
+                            (false, false)
+                        } else {
+                            let visible =
+                                matches!(st.visibility, Visibility::Visible | Visibility::Showing);
+                            if visible {
+                                st.update_targets();
+                            }
+                            (!st.pinned && visible, visible)
+                        }
+                    };
+                    if should_fade {
+                        ensure_spring_running(&state_ev, &ui_ev);
+                    }
+                    if should_schedule {
+                        let st_timer = Rc::clone(&state_ev);
+                        let ui_timer = ui_ev.clone();
+                        state_ev.borrow().collapse_timer.start(
+                            TimerMode::SingleShot,
+                            Duration::from_millis(COLLAPSE_GRACE_MS),
+                            move || {
+                                let (collapse, is_playing) = {
+                                    let st = st_timer.borrow();
+                                    (
+                                        !st.hovered
+                                            && !st.pinned
+                                            && st.drag.is_none()
+                                            && st.resize.is_none(),
+                                        st.is_playing,
+                                    )
+                                };
+                                if collapse {
+                                    set_expanded(&st_timer, &ui_timer, false);
+                                    if !is_playing {
+                                        schedule_pause_hide(&st_timer, &ui_timer);
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    let mut st = state_ev.borrow_mut();
+                    st.scale_factor = *scale_factor as f32;
+                    if let Some(ui) = ui_ev.upgrade() {
+                        st.apply_geometry(&ui);
+                    }
+                }
+                _ => {}
+            }
+            EventResult::Propagate
+        });
+    })?;
+
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
+
+    window::remove_foreground_hooks(&fg_hooks_cell.borrow());
+    UI_HANDLES.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    Ok(())
+}

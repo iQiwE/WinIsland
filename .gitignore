@@ -1,0 +1,19 @@
+# Build outputs
+/target/
+/installer/target/
+/.tmp/
+/installer/.tmp/
+*.pdb
+*.d
+*.old
+*.bak*
+
+# Built binaries (attached to GitHub Releases instead of git history)
+/WinIsland-Setup.exe
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+*.log

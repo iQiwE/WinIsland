@@ -1,0 +1,229 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+pub const DEFAULT_EXPANDED_W: f32 = 396.0;
+pub const MIN_EXPANDED_W: f32 = 320.0;
+pub const MAX_EXPANDED_W: f32 = 640.0;
+pub const MIN_EXTRA_H: f32 = 0.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockEdge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DockEdge::Top => "top",
+            DockEdge::Bottom => "bottom",
+            DockEdge::Left => "left",
+            DockEdge::Right => "right",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bottom" | "1" => DockEdge::Bottom,
+            "left" | "2" => DockEdge::Left,
+            "right" | "3" => DockEdge::Right,
+            _ => DockEdge::Top,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            DockEdge::Top => 0,
+            DockEdge::Bottom => 1,
+            DockEdge::Left => 2,
+            DockEdge::Right => 3,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => DockEdge::Bottom,
+            2 => DockEdge::Left,
+            3 => DockEdge::Right,
+            _ => DockEdge::Top,
+        }
+    }
+
+    pub fn is_vertical(self) -> bool {
+        matches!(self, DockEdge::Left | DockEdge::Right)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    /// Край экрана, к которому прикреплён островок.
+    pub dock_edge: DockEdge,
+    /// Логическая позиция левого края (относительно `mon.left`). `None` = по умолчанию для края.
+    pub custom_x: Option<f32>,
+    /// Логическая позиция верхнего края (относительно `mon.top`). `None` = по умолчанию для края.
+    pub custom_y: Option<f32>,
+    /// Пользовательская ширина развёрнутого островка (свёрнутый масштабируется пропорционально).
+    pub expanded_w: f32,
+    /// Дополнительная высота развёрнутой панели (для списка микшера).
+    pub extra_h: f32,
+    /// Если `true`, перетаскивание и изменение размера заблокированы.
+    pub locked: bool,
+    /// Раскрыт ли выпадающий список микшера приложений.
+    pub mixer_open: bool,
+    /// Список закреплённых приложений (в нижнем регистре), которые всегда видны сверху.
+    pub pinned_apps: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            dock_edge: DockEdge::Top,
+            custom_x: None,
+            custom_y: None,
+            expanded_w: DEFAULT_EXPANDED_W,
+            extra_h: 0.0,
+            locked: false,
+            mixer_open: false,
+            pinned_apps: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        let Some(path) = config_path() else {
+            return cfg;
+        };
+        let Ok(content) = fs::read_to_string(path) else {
+            return cfg;
+        };
+
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "dock_edge" => {
+                    cfg.dock_edge = DockEdge::from_str(val);
+                }
+                "custom_x" => {
+                    cfg.custom_x = val.parse::<f32>().ok().filter(|v| v.is_finite());
+                }
+                "custom_y" => {
+                    cfg.custom_y = val.parse::<f32>().ok().filter(|v| v.is_finite());
+                }
+                "expanded_w" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        if v.is_finite() {
+                            cfg.expanded_w = v.clamp(MIN_EXPANDED_W, MAX_EXPANDED_W);
+                        }
+                    }
+                }
+                "extra_h" => {
+                    if let Ok(v) = val.parse::<f32>() {
+                        if v.is_finite() {
+                            cfg.extra_h = v.max(MIN_EXTRA_H);
+                        }
+                    }
+                }
+                "locked" => {
+                    cfg.locked = matches!(val, "1" | "true" | "yes");
+                }
+                "mixer_open" => {
+                    cfg.mixer_open = matches!(val, "1" | "true" | "yes");
+                }
+                "pinned_apps" => {
+                    cfg.pinned_apps = val
+                        .split(',')
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    pub fn save(&self) {
+        let Some(path) = config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        let mut out = String::new();
+        out.push_str(&format!("dock_edge={}\n", self.dock_edge.as_str()));
+        if let Some(x) = self.custom_x {
+            out.push_str(&format!("custom_x={x:.1}\n"));
+        }
+        if let Some(y) = self.custom_y {
+            out.push_str(&format!("custom_y={y:.1}\n"));
+        }
+        out.push_str(&format!("expanded_w={:.1}\n", self.expanded_w));
+        out.push_str(&format!("extra_h={:.1}\n", self.extra_h));
+        out.push_str(&format!("locked={}\n", if self.locked { "true" } else { "false" }));
+        out.push_str(&format!(
+            "mixer_open={}\n",
+            if self.mixer_open { "true" } else { "false" }
+        ));
+        if !self.pinned_apps.is_empty() {
+            out.push_str(&format!("pinned_apps={}\n", self.pinned_apps.join(",")));
+        }
+
+        let _ = fs::write(path, out);
+    }
+
+    pub fn is_app_pinned(&self, name: &str) -> bool {
+        let key = name.trim().to_lowercase();
+        self.pinned_apps.iter().any(|p| p == &key)
+    }
+
+    /// Переключает закрепление приложения и возвращает новое состояние (`true` = закреплено).
+    pub fn toggle_app_pin(&mut self, name: &str) -> bool {
+        let key = name.trim().to_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.pinned_apps.iter().position(|p| p == &key) {
+            self.pinned_apps.remove(pos);
+            self.save();
+            false
+        } else {
+            self.pinned_apps.push(key);
+            self.save();
+            true
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let pinned = std::mem::take(&mut self.pinned_apps);
+        *self = Self::default();
+        self.pinned_apps = pinned;
+        self.save();
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    if let Ok(appdata) = env::var("APPDATA") {
+        let mut p = PathBuf::from(appdata);
+        p.push("WinIsland");
+        p.push("config.ini");
+        return Some(p);
+    }
+    let mut exe_dir = env::current_exe().ok()?;
+    exe_dir.pop();
+    exe_dir.push("win-island.ini");
+    Some(exe_dir)
+}
