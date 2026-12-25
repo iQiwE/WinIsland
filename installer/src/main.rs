@@ -13,15 +13,20 @@ use std::process::Command;
 
 use flate2::read::ZlibDecoder;
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, GetStockObject, SetBkMode, SetTextColor, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_PITCH, FF_SWISS, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
+    InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH,
+    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
+    HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
@@ -37,18 +42,20 @@ use windows::Win32::UI::Shell::{
     ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO,
-    MSG, SM_CXSCREEN, SM_CYSCREEN, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, DrawIconEx,
+    GetClientRect, GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW,
+    LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, DI_NORMAL, ES_AUTOHSCROLL, HICON, HMENU, IDC_ARROW, IMAGE_ICON, LR_SHARED,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 const APP_NAME: &str = "WinIsland";
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = "0.1.1";
 const APP_PUBLISHER: &str = "WinIsland";
 const APP_EXE_NAME: &str = "win-island.exe";
 const UNINSTALL_EXE_NAME: &str = "uninstall.exe";
@@ -60,26 +67,86 @@ const UNINSTALL_KEY_PATH: PCWSTR =
 
 const PAYLOAD_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/win-island.exe.zlib"));
 
+const CLIENT_W: i32 = 544;
+const CLIENT_H: i32 = 420;
 const IDC_PATH_EDIT: usize = 101;
-const IDC_CHK_STARTMENU: usize = 102;
-const IDC_CHK_DESKTOP: usize = 103;
-const IDC_CHK_AUTOSTART: usize = 104;
-const IDC_CHK_LAUNCH: usize = 105;
-const IDC_BTN_INSTALL: usize = 106;
-const IDC_BTN_CANCEL: usize = 107;
-const IDC_BTN_BROWSE: usize = 108;
 
-const BST_CHECKED_VAL: usize = 1;
+// Цвета (формат Win32 COLORREF: 0x00BB_GGRR)
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32))
+}
 
-static mut H_PATH_EDIT: HWND = HWND(std::ptr::null_mut());
-static mut H_CHK_STARTMENU: HWND = HWND(std::ptr::null_mut());
-static mut H_CHK_DESKTOP: HWND = HWND(std::ptr::null_mut());
-static mut H_CHK_AUTOSTART: HWND = HWND(std::ptr::null_mut());
-static mut H_CHK_LAUNCH: HWND = HWND(std::ptr::null_mut());
-static mut H_BG_BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
-static mut H_EDIT_BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
-static mut H_FONT_TITLE: HFONT = HFONT(std::ptr::null_mut());
-static mut H_FONT_BODY: HFONT = HFONT(std::ptr::null_mut());
+const COL_BG: COLORREF = rgb(0x11, 0x13, 0x1A);
+const COL_HEADER: COLORREF = rgb(0x17, 0x1B, 0x28);
+const COL_CARD: COLORREF = rgb(0x1A, 0x1F, 0x2C);
+const COL_CARD_BORDER: COLORREF = rgb(0x2B, 0x32, 0x45);
+const COL_INPUT_BG: COLORREF = rgb(0x12, 0x15, 0x1E);
+const COL_INPUT_BORDER: COLORREF = rgb(0x34, 0x3C, 0x52);
+const COL_TEXT: COLORREF = rgb(0xF3, 0xF5, 0xFA);
+const COL_TEXT_MUTED: COLORREF = rgb(0x95, 0x9E, 0xB3);
+const COL_TEXT_DIM: COLORREF = rgb(0x6D, 0x76, 0x8C);
+const COL_ACCENT: COLORREF = rgb(0x6C, 0xE5, 0xA5);
+const COL_ACCENT_HOVER: COLORREF = rgb(0x82, 0xED, 0xB4);
+const COL_ACCENT_TEXT: COLORREF = rgb(0x0D, 0x14, 0x12);
+const COL_BTN_DARK: COLORREF = rgb(0x25, 0x2B, 0x3B);
+const COL_BTN_DARK_HOVER: COLORREF = rgb(0x30, 0x38, 0x4C);
+const COL_ROW_HOVER: COLORREF = rgb(0x22, 0x28, 0x38);
+const COL_BLUE: COLORREF = rgb(0x79, 0xB8, 0xFF);
+const COL_DIVIDER: COLORREF = rgb(0x24, 0x2A, 0x3A);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    Browse,
+    Install,
+    Cancel,
+    Chk(usize),
+}
+
+#[derive(Clone)]
+struct UiState {
+    chk: [bool; 4], // start_menu, desktop, autostart, launch_after
+    hover: HoverTarget,
+    finished: bool,
+    installed_path: String,
+    h_edit: HWND,
+    h_edit_brush: HBRUSH,
+    h_icon: HICON,
+    f_title: HFONT,
+    f_sub: HFONT,
+    f_label: HFONT,
+    f_body: HFONT,
+    f_btn: HFONT,
+    f_badge: HFONT,
+    f_small: HFONT,
+}
+
+static mut UI: Option<UiState> = None;
+
+fn rect_browse() -> RECT {
+    RECT { left: 416, top: 150, right: 504, bottom: 182 }
+}
+fn rect_chk(idx: usize) -> RECT {
+    let y = 236 + (idx as i32) * 28;
+    RECT { left: 32, top: y, right: 512, bottom: y + 26 }
+}
+fn rect_install() -> RECT {
+    RECT { left: 378, top: 368, right: 520, bottom: 404 }
+}
+fn rect_cancel() -> RECT {
+    RECT { left: 280, top: 368, right: 368, bottom: 404 }
+}
+
+fn pt_in(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+const CHK_LABELS: [&str; 4] = [
+    "Создать ярлык в меню «Пуск»",
+    "Создать ярлык на рабочем столе",
+    "Запускать вместе с Windows",
+    "Запустить сразу (покажет полоску-индикатор)",
+];
 
 #[derive(Debug, Clone)]
 struct InstallOptions {
@@ -218,20 +285,8 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstall_exe: &Pat
         );
 
         let no_modify: u32 = 1;
-        let _ = RegSetValueExW(
-            hkey,
-            w!("NoModify"),
-            0,
-            REG_DWORD,
-            Some(&no_modify.to_le_bytes()),
-        );
-        let _ = RegSetValueExW(
-            hkey,
-            w!("NoRepair"),
-            0,
-            REG_DWORD,
-            Some(&no_modify.to_le_bytes()),
-        );
+        let _ = RegSetValueExW(hkey, w!("NoModify"), 0, REG_DWORD, Some(&no_modify.to_le_bytes()));
+        let _ = RegSetValueExW(hkey, w!("NoRepair"), 0, REG_DWORD, Some(&no_modify.to_le_bytes()));
         let _ = RegSetValueExW(
             hkey,
             w!("EstimatedSize"),
@@ -248,7 +303,6 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     stop_running_app();
     fs::create_dir_all(&opts.dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
 
-    // Распаковываем встроенный win-island.exe
     let mut decoder = ZlibDecoder::new(PAYLOAD_ZLIB);
     let mut exe_bytes = Vec::new();
     decoder
@@ -258,7 +312,6 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     let target_exe = opts.dir.join(APP_EXE_NAME);
     fs::write(&target_exe, &exe_bytes).map_err(|e| format!("Не удалось записать файл: {e}"))?;
 
-    // Копируем сам установщик как деинсталлятор
     let current_exe = env::current_exe().map_err(|e| e.to_string())?;
     let uninstall_exe = opts.dir.join(UNINSTALL_EXE_NAME);
     if current_exe != uninstall_exe {
@@ -285,7 +338,9 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     );
 
     if opts.launch_after {
+        // Передаём --installed, чтобы островок сразу показался с яркой полосочкой-индикатором.
         let _ = Command::new(&target_exe)
+            .arg("--installed")
             .current_dir(&opts.dir)
             .spawn();
     }
@@ -293,7 +348,12 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     Ok(target_exe)
 }
 
-fn show_msg(parent: HWND, title: &str, text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> i32 {
+fn show_msg(
+    parent: HWND,
+    title: &str,
+    text: &str,
+    flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
+) -> i32 {
     let t = to_wide(title);
     let m = to_wide(text);
     unsafe { MessageBoxW(parent, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), flags).0 }
@@ -308,7 +368,6 @@ fn perform_uninstall(silent: bool) {
             MB_YESNO | MB_ICONQUESTION,
         );
         if ans != 6 {
-            // IDYES = 6
             return;
         }
     }
@@ -351,7 +410,6 @@ fn perform_uninstall(silent: bool) {
 
     let _ = fs::remove_file(install_dir.join(APP_EXE_NAME));
 
-    // Отложенное удаление папки с самим uninstall.exe после выхода процесса
     let cmd_str = format!(
         "ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"",
         install_dir.display()
@@ -379,10 +437,6 @@ unsafe fn get_window_string(hwnd: HWND) -> String {
     let mut buf = vec![0u16; len as usize + 1];
     let copied = GetWindowTextW(hwnd, &mut buf);
     String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-}
-
-unsafe fn is_checked(hwnd: HWND) -> bool {
-    SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED_VAL
 }
 
 fn pick_install_folder(owner: HWND, current: &str) -> Option<PathBuf> {
@@ -436,8 +490,378 @@ fn pick_install_folder(owner: HWND, current: &str) -> Option<PathBuf> {
     }
 }
 
-unsafe fn set_font(hwnd: HWND, font: HFONT) {
-    SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+unsafe fn make_font(size: i32, weight: i32) -> HFONT {
+    let name = to_wide("Segoe UI");
+    let f = CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+        PCWSTR(name.as_ptr()),
+    );
+    if f.0.is_null() {
+        HFONT(GetStockObject(DEFAULT_GUI_FONT).0)
+    } else {
+        f
+    }
+}
+
+unsafe fn fill_round_rect(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    r: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: Option<COLORREF>,
+) {
+    let brush = CreateSolidBrush(fill);
+    let pen = match border {
+        Some(c) => CreatePen(PS_SOLID, 1, c),
+        None => CreatePen(PS_SOLID, 1, fill),
+    };
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    let _ = DeleteObject(brush);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_text_line(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    font: HFONT,
+    color: COLORREF,
+    text: &str,
+    mut r: RECT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let old_f = SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT);
+    let mut w = to_wide(text);
+    w.pop(); // without NUL
+    let _ = DrawTextW(hdc, &mut w, &mut r, flags);
+    SelectObject(hdc, old_f);
+}
+
+unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc_win = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+
+    // Двойная буферизация для идеальной плавности без мерцания
+    let hdc = CreateCompatibleDC(hdc_win);
+    let bmp = CreateCompatibleBitmap(hdc_win, w, h);
+    let old_bmp = SelectObject(hdc, bmp);
+
+    // Основной фон
+    let bg_brush = CreateSolidBrush(COL_BG);
+    FillRect(hdc, &rc, bg_brush);
+    let _ = DeleteObject(bg_brush);
+
+    // Верхний hero-баннер
+    let header_rc = RECT { left: 0, top: 0, right: w, bottom: 104 };
+    let hdr_brush = CreateSolidBrush(COL_HEADER);
+    FillRect(hdc, &header_rc, hdr_brush);
+    let _ = DeleteObject(hdr_brush);
+
+    // Тонкая акцентная линия под баннером (мятный + синий)
+    let line_l = RECT { left: 0, top: 102, right: w / 2, bottom: 104 };
+    let line_r = RECT { left: w / 2, top: 102, right: w, bottom: 104 };
+    let bl = CreateSolidBrush(COL_ACCENT);
+    let br = CreateSolidBrush(COL_BLUE);
+    FillRect(hdc, &line_l, bl);
+    FillRect(hdc, &line_r, br);
+    let _ = DeleteObject(bl);
+    let _ = DeleteObject(br);
+
+    // Иконка приложения
+    if !st.h_icon.0.is_null() {
+        let _ = DrawIconEx(hdc, 28, 22, st.h_icon, 58, 58, 0, None, DI_NORMAL);
+    }
+
+    // Заголовок и бейдж версии
+    draw_text_line(
+        hdc,
+        st.f_title,
+        COL_TEXT,
+        "WinIsland",
+        RECT { left: 102, top: 20, right: 240, bottom: 54 },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    fill_round_rect(
+        hdc,
+        RECT { left: 222, top: 27, right: 278, bottom: 48 },
+        10,
+        rgb(0x1D, 0x35, 0x2C),
+        Some(rgb(0x3B, 0x7A, 0x5C)),
+    );
+    draw_text_line(
+        hdc,
+        st.f_badge,
+        COL_ACCENT,
+        &format!("v{APP_VERSION}"),
+        RECT { left: 222, top: 27, right: 278, bottom: 48 },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text_line(
+        hdc,
+        st.f_sub,
+        COL_TEXT_MUTED,
+        "Нативный Dynamic Island для Windows 10/11 · без WebView",
+        RECT { left: 102, top: 54, right: 520, bottom: 78 },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    if st.finished {
+        // Карточка успешной установки
+        fill_round_rect(
+            hdc,
+            RECT { left: 24, top: 128, right: 520, bottom: 320 },
+            14,
+            COL_CARD,
+            Some(COL_CARD_BORDER),
+        );
+        fill_round_rect(
+            hdc,
+            RECT { left: 244, top: 156, right: 300, bottom: 212 },
+            28,
+            rgb(0x1C, 0x3A, 0x2E),
+            Some(COL_ACCENT),
+        );
+        let pen = CreatePen(PS_SOLID, 3, COL_ACCENT);
+        let old_p = SelectObject(hdc, pen);
+        let _ = MoveToEx(hdc, 260, 184, None);
+        let _ = LineTo(hdc, 269, 193);
+        let _ = LineTo(hdc, 286, 174);
+        SelectObject(hdc, old_p);
+        let _ = DeleteObject(pen);
+
+        draw_text_line(
+            hdc,
+            st.f_title,
+            COL_TEXT,
+            "Установка завершена",
+            RECT { left: 40, top: 226, right: 504, bottom: 258 },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text_line(
+            hdc,
+            st.f_body,
+            COL_TEXT_MUTED,
+            &st.installed_path,
+            RECT { left: 48, top: 266, right: 496, bottom: 292 },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let r_done = rect_install();
+        fill_round_rect(
+            hdc,
+            r_done,
+            10,
+            if st.hover == HoverTarget::Install { COL_ACCENT_HOVER } else { COL_ACCENT },
+            None,
+        );
+        draw_text_line(
+            hdc,
+            st.f_btn,
+            COL_ACCENT_TEXT,
+            "Готово",
+            r_done,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else {
+        // Карточка 1: Папка установки
+        fill_round_rect(
+            hdc,
+            RECT { left: 24, top: 118, right: 520, bottom: 196 },
+            12,
+            COL_CARD,
+            Some(COL_CARD_BORDER),
+        );
+        draw_text_line(
+            hdc,
+            st.f_label,
+            COL_TEXT_MUTED,
+            "ПАПКА УСТАНОВКИ",
+            RECT { left: 40, top: 128, right: 320, bottom: 146 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Обводка вокруг поля пути
+        fill_round_rect(
+            hdc,
+            RECT { left: 40, top: 150, right: 408, bottom: 182 },
+            8,
+            COL_INPUT_BG,
+            Some(COL_INPUT_BORDER),
+        );
+
+        // Кнопка "Обзор..."
+        let rb = rect_browse();
+        fill_round_rect(
+            hdc,
+            rb,
+            8,
+            if st.hover == HoverTarget::Browse { COL_BTN_DARK_HOVER } else { COL_BTN_DARK },
+            Some(COL_INPUT_BORDER),
+        );
+        draw_text_line(
+            hdc,
+            st.f_body,
+            COL_TEXT,
+            "Обзор...",
+            rb,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Карточка 2: Параметры
+        fill_round_rect(
+            hdc,
+            RECT { left: 24, top: 208, right: 520, bottom: 350 },
+            12,
+            COL_CARD,
+            Some(COL_CARD_BORDER),
+        );
+        draw_text_line(
+            hdc,
+            st.f_label,
+            COL_TEXT_MUTED,
+            "ПАРАМЕТРЫ",
+            RECT { left: 40, top: 217, right: 320, bottom: 234 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        for (i, label) in CHK_LABELS.iter().enumerate() {
+            let rr = rect_chk(i);
+            if st.hover == HoverTarget::Chk(i) {
+                fill_round_rect(hdc, rr, 6, COL_ROW_HOVER, None);
+            }
+            let box_rc = RECT {
+                left: rr.left + 8,
+                top: rr.top + 4,
+                right: rr.left + 26,
+                bottom: rr.top + 22,
+            };
+            if st.chk[i] {
+                fill_round_rect(hdc, box_rc, 5, COL_ACCENT, None);
+                let pen = CreatePen(PS_SOLID, 2, COL_ACCENT_TEXT);
+                let old_p = SelectObject(hdc, pen);
+                let _ = MoveToEx(hdc, box_rc.left + 4, box_rc.top + 9, None);
+                let _ = LineTo(hdc, box_rc.left + 7, box_rc.top + 12);
+                let _ = LineTo(hdc, box_rc.left + 14, box_rc.top + 5);
+                SelectObject(hdc, old_p);
+                let _ = DeleteObject(pen);
+            } else {
+                fill_round_rect(hdc, box_rc, 5, COL_INPUT_BG, Some(COL_INPUT_BORDER));
+            }
+            draw_text_line(
+                hdc,
+                st.f_body,
+                if st.chk[i] { COL_TEXT } else { COL_TEXT_MUTED },
+                label,
+                RECT {
+                    left: rr.left + 36,
+                    top: rr.top,
+                    right: rr.right - 8,
+                    bottom: rr.bottom,
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+
+        // Разделитель и подвал
+        let div = RECT { left: 0, top: 358, right: w, bottom: 359 };
+        let bd = CreateSolidBrush(COL_DIVIDER);
+        FillRect(hdc, &div, bd);
+        let _ = DeleteObject(bd);
+
+        draw_text_line(
+            hdc,
+            st.f_small,
+            COL_TEXT_DIM,
+            "~7.9 МБ · 64-bit · MIT License",
+            RECT { left: 26, top: 368, right: 260, bottom: 404 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let rc_cancel = rect_cancel();
+        fill_round_rect(
+            hdc,
+            rc_cancel,
+            9,
+            if st.hover == HoverTarget::Cancel { COL_BTN_DARK_HOVER } else { COL_BTN_DARK },
+            Some(COL_INPUT_BORDER),
+        );
+        draw_text_line(
+            hdc,
+            st.f_body,
+            COL_TEXT,
+            "Отмена",
+            rc_cancel,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let rc_inst = rect_install();
+        fill_round_rect(
+            hdc,
+            rc_inst,
+            9,
+            if st.hover == HoverTarget::Install { COL_ACCENT_HOVER } else { COL_ACCENT },
+            None,
+        );
+        draw_text_line(
+            hdc,
+            st.f_btn,
+            COL_ACCENT_TEXT,
+            "Установить",
+            rc_inst,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    let _ = BitBlt(hdc_win, 0, 0, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bmp);
+    let _ = DeleteObject(bmp);
+    let _ = DeleteDC(hdc);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+fn hit_test(x: i32, y: i32, finished: bool) -> HoverTarget {
+    if finished {
+        return if pt_in(&rect_install(), x, y) {
+            HoverTarget::Install
+        } else {
+            HoverTarget::None
+        };
+    }
+    if pt_in(&rect_browse(), x, y) {
+        return HoverTarget::Browse;
+    }
+    if pt_in(&rect_install(), x, y) {
+        return HoverTarget::Install;
+    }
+    if pt_in(&rect_cancel(), x, y) {
+        return HoverTarget::Cancel;
+    }
+    for i in 0..4 {
+        if pt_in(&rect_chk(i), x, y) {
+            return HoverTarget::Chk(i);
+        }
+    }
+    HoverTarget::None
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -448,173 +872,159 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            H_BG_BRUSH = CreateSolidBrush(COLORREF(0x001E_1816));
-            H_EDIT_BRUSH = CreateSolidBrush(COLORREF(0x002B_2422));
-
-            let font_name = to_wide("Segoe UI");
-            H_FONT_TITLE = CreateFontW(
-                -20, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0,
-                DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(font_name.as_ptr()),
-            );
-            H_FONT_BODY = CreateFontW(
-                -13, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-                DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32, PCWSTR(font_name.as_ptr()),
-            );
-            if H_FONT_BODY.0.is_null() {
-                H_FONT_BODY = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
-            }
-
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-
-            let title = CreateWindowExW(
-                Default::default(), w!("STATIC"),
-                w!("Установка WinIsland v0.1.0"),
-                WS_CHILD | WS_VISIBLE,
-                24, 20, 456, 28, hwnd, None, hinst, None,
-            ).unwrap();
-            set_font(title, H_FONT_TITLE);
-
-            let sub = CreateWindowExW(
-                Default::default(), w!("STATIC"),
-                w!("Нативный Dynamic Island для Windows (медиа и микшер громкости)"),
-                WS_CHILD | WS_VISIBLE,
-                24, 50, 456, 20, hwnd, None, hinst, None,
-            ).unwrap();
-            set_font(sub, H_FONT_BODY);
-
-            let lbl = CreateWindowExW(
-                Default::default(), w!("STATIC"),
-                w!("Папка установки:"),
-                WS_CHILD | WS_VISIBLE,
-                24, 84, 200, 18, hwnd, None, hinst, None,
-            ).unwrap();
-            set_font(lbl, H_FONT_BODY);
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let h_icon = LoadImageW(hinst, PCWSTR(1 as *const u16), IMAGE_ICON, 64, 64, LR_SHARED)
+                .map(|h| HICON(h.0))
+                .unwrap_or_default();
+            let h_edit_brush = CreateSolidBrush(COL_INPUT_BG);
+            let f_title = make_font(22, FW_BOLD.0 as i32);
+            let f_sub = make_font(12, FW_NORMAL.0 as i32);
+            let f_label = make_font(10, FW_SEMIBOLD.0 as i32);
+            let f_body = make_font(13, FW_NORMAL.0 as i32);
+            let f_btn = make_font(13, FW_SEMIBOLD.0 as i32);
+            let f_badge = make_font(11, FW_SEMIBOLD.0 as i32);
+            let f_small = make_font(11, FW_NORMAL.0 as i32);
 
             let def_dir = to_wide(&default_install_dir().to_string_lossy());
-            H_PATH_EDIT = CreateWindowExW(
-                Default::default(), w!("EDIT"),
+            let h_edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
                 PCWSTR(def_dir.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                24, 106, 354, 26, hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_PATH_EDIT as *mut _),
-                hinst, None,
-            ).unwrap();
-            set_font(H_PATH_EDIT, H_FONT_BODY);
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+                48,
+                158,
+                352,
+                18,
+                hwnd,
+                HMENU(IDC_PATH_EDIT as *mut _),
+                hinst,
+                None,
+            )
+            .unwrap();
+            SendMessageW(h_edit, WM_SETFONT, WPARAM(f_body.0 as usize), LPARAM(1));
 
-            let btn_browse = CreateWindowExW(
-                Default::default(), w!("BUTTON"), w!("Обзор..."),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                386, 105, 86, 28, hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_BTN_BROWSE as *mut _),
-                hinst, None,
-            ).unwrap();
-            set_font(btn_browse, H_FONT_BODY);
-
-            let make_chk = |text: PCWSTR, y: i32, id: usize, checked: bool| -> HWND {
-                let h = CreateWindowExW(
-                    Default::default(), w!("BUTTON"), text,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                    24, y, 400, 22, hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
-                    hinst, None,
-                ).unwrap();
-                set_font(h, H_FONT_BODY);
-                if checked {
-                    SendMessageW(h, BM_SETCHECK, WPARAM(BST_CHECKED_VAL), LPARAM(0));
-                }
-                h
-            };
-
-            H_CHK_STARTMENU = make_chk(w!("Создать ярлык в меню «Пуск»"), 148, IDC_CHK_STARTMENU, true);
-            H_CHK_DESKTOP = make_chk(w!("Создать ярлык на рабочем столе"), 174, IDC_CHK_DESKTOP, true);
-            H_CHK_AUTOSTART = make_chk(w!("Запускать вместе с Windows"), 200, IDC_CHK_AUTOSTART, false);
-            H_CHK_LAUNCH = make_chk(w!("Запустить WinIsland после установки"), 226, IDC_CHK_LAUNCH, true);
-
-            let btn_install = CreateWindowExW(
-                Default::default(), w!("BUTTON"), w!("Установить"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                272, 268, 106, 30, hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_BTN_INSTALL as *mut _),
-                hinst, None,
-            ).unwrap();
-            set_font(btn_install, H_FONT_BODY);
-
-            let btn_cancel = CreateWindowExW(
-                Default::default(), w!("BUTTON"), w!("Отмена"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                386, 268, 86, 30, hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(IDC_BTN_CANCEL as *mut _),
-                hinst, None,
-            ).unwrap();
-            set_font(btn_cancel, H_FONT_BODY);
-
+            UI = Some(UiState {
+                chk: [true, true, false, true],
+                hover: HoverTarget::None,
+                finished: false,
+                installed_path: String::new(),
+                h_edit,
+                h_edit_brush,
+                h_icon,
+                f_title,
+                f_sub,
+                f_label,
+                f_body,
+                f_btn,
+                f_badge,
+                f_small,
+            });
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00F4_F0EE));
-            LRESULT(H_BG_BRUSH.0 as isize)
-        }
+        WM_ERASEBKGND => LRESULT(1),
         WM_CTLCOLOREDIT => {
-            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(0x00FF_FFFF));
-            LRESULT(H_EDIT_BRUSH.0 as isize)
-        }
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            if id == IDC_BTN_CANCEL {
-                PostQuitMessage(0);
-                return LRESULT(0);
-            }
-            if id == IDC_BTN_BROWSE {
-                let current = get_window_string(H_PATH_EDIT);
-                if let Some(chosen) = pick_install_folder(hwnd, &current) {
-                    let chosen_w = to_wide(&chosen.to_string_lossy());
-                    let _ = SetWindowTextW(H_PATH_EDIT, PCWSTR(chosen_w.as_ptr()));
-                }
-                return LRESULT(0);
-            }
-            if id == IDC_BTN_INSTALL {
-                let dir_str = get_window_string(H_PATH_EDIT);
-                let dir = if dir_str.trim().is_empty() {
-                    default_install_dir()
-                } else {
-                    PathBuf::from(dir_str.trim())
-                };
-                let opts = InstallOptions {
-                    dir,
-                    start_menu: is_checked(H_CHK_STARTMENU),
-                    desktop: is_checked(H_CHK_DESKTOP),
-                    autostart: is_checked(H_CHK_AUTOSTART),
-                    launch_after: is_checked(H_CHK_LAUNCH),
-                };
-
-                match perform_install(&opts) {
-                    Ok(exe) => {
-                        if !opts.launch_after {
-                            show_msg(
-                                hwnd,
-                                "Установка завершена",
-                                &format!("WinIsland установлен в:\n{}", exe.display()),
-                                MB_OK | MB_ICONINFORMATION,
-                            );
-                        }
-                        PostQuitMessage(0);
-                    }
-                    Err(err) => {
-                        show_msg(hwnd, "Ошибка установки", &err, MB_OK | MB_ICONERROR);
-                    }
-                }
-                return LRESULT(0);
+            if let Some(ref st) = UI {
+                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, COL_TEXT);
+                SetBkMode(hdc, TRANSPARENT);
+                return LRESULT(st.h_edit_brush.0 as isize);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(ref mut st) = UI {
+                let next = hit_test(x, y, st.finished);
+                if next != st.hover {
+                    st.hover = next;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let action = if let Some(ref mut st) = UI {
+                let hit = hit_test(x, y, st.finished);
+                if let HoverTarget::Chk(idx) = hit {
+                    st.chk[idx] = !st.chk[idx];
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                hit
+            } else {
+                HoverTarget::None
+            };
+
+            match action {
+                HoverTarget::Cancel => PostQuitMessage(0),
+                HoverTarget::Browse => {
+                    if let Some(ref st) = UI {
+                        let current = get_window_string(st.h_edit);
+                        if let Some(chosen) = pick_install_folder(hwnd, &current) {
+                            let w = to_wide(&chosen.to_string_lossy());
+                            let _ = SetWindowTextW(st.h_edit, PCWSTR(w.as_ptr()));
+                        }
+                    }
+                }
+                HoverTarget::Install => {
+                    let (finished, opts) = if let Some(ref st) = UI {
+                        if st.finished {
+                            (true, None)
+                        } else {
+                            let dir_str = get_window_string(st.h_edit);
+                            let dir = if dir_str.trim().is_empty() {
+                                default_install_dir()
+                            } else {
+                                PathBuf::from(dir_str.trim())
+                            };
+                            (
+                                false,
+                                Some(InstallOptions {
+                                    dir,
+                                    start_menu: st.chk[0],
+                                    desktop: st.chk[1],
+                                    autostart: st.chk[2],
+                                    launch_after: st.chk[3],
+                                }),
+                            )
+                        }
+                    } else {
+                        (true, None)
+                    };
+
+                    if finished {
+                        PostQuitMessage(0);
+                    } else if let Some(opts) = opts {
+                        match perform_install(&opts) {
+                            Ok(exe) => {
+                                if opts.launch_after {
+                                    PostQuitMessage(0);
+                                } else if let Some(ref mut st) = UI {
+                                    st.finished = true;
+                                    st.installed_path = exe.display().to_string();
+                                    let _ = ShowWindow(st.h_edit, SW_HIDE);
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            Err(err) => {
+                                show_msg(hwnd, "Ошибка установки", &err, MB_OK | MB_ICONERROR);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            if let Some(ref st) = UI {
+                paint_ui(hwnd, st);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_CLOSE | WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -660,26 +1070,29 @@ fn main() {
             hInstance: hinst,
             hIcon: LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: CreateSolidBrush(COLORREF(0x001E_1816)),
+            hbrBackground: CreateSolidBrush(COL_BG),
             lpszClassName: class_name,
             ..Default::default()
         };
         RegisterClassW(&wc);
 
-        let w = 508;
-        let h = 352;
-        let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+        let style = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_VISIBLE.0);
+        let mut wr = RECT { left: 0, top: 0, right: CLIENT_W, bottom: CLIENT_H };
+        let _ = AdjustWindowRectEx(&mut wr, style, false, WINDOW_EX_STYLE(0));
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
+        let x = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
 
         let hwnd = CreateWindowExW(
-            Default::default(),
+            WINDOW_EX_STYLE(0),
             class_name,
             w!("Установка WinIsland"),
-            WS_OVERLAPPED_SETUP,
+            style,
             if x > 0 { x } else { CW_USEDEFAULT },
             if y > 0 { y } else { CW_USEDEFAULT },
-            w,
-            h,
+            win_w,
+            win_h,
             None,
             None,
             hinst,
@@ -702,10 +1115,7 @@ fn main() {
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
 
-        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -714,8 +1124,3 @@ fn main() {
         }
     }
 }
-
-const WS_OVERLAPPED_SETUP: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE =
-    windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-        WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_VISIBLE.0,
-    );

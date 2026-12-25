@@ -57,10 +57,52 @@ impl DockEdge {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandStyle {
+    /// Полностью матовый (полупрозрачный тёмный фон + размытие Acrylic всегда).
+    Matte,
+    /// Полностью прозрачный в свёрнутом состоянии (остаётся только текст).
+    Transparent,
+}
+
+impl IslandStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IslandStyle::Matte => "matte",
+            IslandStyle::Transparent => "transparent",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "transparent" | "1" | "clear" => IslandStyle::Transparent,
+            _ => IslandStyle::Matte,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            IslandStyle::Matte => 0,
+            IslandStyle::Transparent => 1,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => IslandStyle::Transparent,
+            _ => IslandStyle::Matte,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Край экрана, к которому прикреплён островок.
     pub dock_edge: DockEdge,
+    /// Стиль островка: матовый или прозрачный.
+    pub style: IslandStyle,
+    /// Выбранный монитор (имя устройства Win32, например `\\.\DISPLAY2`). `None` = основной.
+    pub monitor_device: Option<String>,
     /// Логическая позиция левого края (относительно `mon.left`). `None` = по умолчанию для края.
     pub custom_x: Option<f32>,
     /// Логическая позиция верхнего края (относительно `mon.top`). `None` = по умолчанию для края.
@@ -81,6 +123,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             dock_edge: DockEdge::Top,
+            style: IslandStyle::Matte,
+            monitor_device: None,
             custom_x: None,
             custom_y: None,
             expanded_w: DEFAULT_EXPANDED_W,
@@ -115,6 +159,14 @@ impl AppConfig {
             match key {
                 "dock_edge" => {
                     cfg.dock_edge = DockEdge::from_str(val);
+                }
+                "style" => {
+                    cfg.style = IslandStyle::from_str(val);
+                }
+                "monitor" => {
+                    if !val.is_empty() {
+                        cfg.monitor_device = Some(val.to_string());
+                    }
                 }
                 "custom_x" => {
                     cfg.custom_x = val.parse::<f32>().ok().filter(|v| v.is_finite());
@@ -165,6 +217,10 @@ impl AppConfig {
 
         let mut out = String::new();
         out.push_str(&format!("dock_edge={}\n", self.dock_edge.as_str()));
+        out.push_str(&format!("style={}\n", self.style.as_str()));
+        if let Some(ref mon) = self.monitor_device {
+            out.push_str(&format!("monitor={mon}\n"));
+        }
         if let Some(x) = self.custom_x {
             out.push_str(&format!("custom_x={x:.1}\n"));
         }

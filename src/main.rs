@@ -13,7 +13,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use config::{AppConfig, DockEdge, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W, MIN_EXTRA_H};
+use config::{
+    AppConfig, DockEdge, IslandStyle, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W,
+    MIN_EXTRA_H,
+};
 use media::{CoverUpdate, MediaController, MediaUpdate};
 use mixer::{AppSessionSnapshot, MixerController, MixerSnapshot};
 use slint::winit_030::winit::event::WindowEvent;
@@ -22,7 +25,7 @@ use slint::{
     ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak,
 };
 use tray::{TrayAction, TrayHandles};
-use window::BackdropKind;
+use window::{BackdropKind, MonitorBounds};
 use windows::Win32::Foundation::HWND;
 
 slint::include_modules!();
@@ -59,6 +62,7 @@ const FRAME_DT: f32 = 1.0 / 60.0;
 
 const COLLAPSE_GRACE_MS: u64 = 280;
 const PAUSE_HIDE_DELAY_MS: u64 = 1800;
+const INDICATOR_HIGHLIGHT_MS: u64 = 5000;
 const MIXER_POLL_MS: u64 = 1000;
 const EDGE_SENSOR_MS: u64 = 120;
 const EDGE_HALF_SPAN_LOGICAL: f32 = 110.0;
@@ -130,15 +134,21 @@ impl SpringValue {
 
 struct IslandState {
     hwnd: Option<HWND>,
+    indicator_hwnd: Option<HWND>,
+    indicator_highlight: bool,
     backdrop: BackdropKind,
     backdrop_enabled: bool,
     scale_factor: f32,
     use_pill_region: bool,
     corner_radius: f32,
 
+    monitors: Vec<MonitorBounds>,
+    active_monitor: MonitorBounds,
+
     cfg: AppConfig,
     visibility: Visibility,
     is_playing: bool,
+    has_active_audio: bool,
     app_in_foreground: bool,
     expanded: bool,
     pinned: bool,
@@ -167,22 +177,29 @@ struct IslandState {
     pause_hide_timer: Timer,
     mixer_poll_timer: Timer,
     edge_sensor_timer: Timer,
+    indicator_timer: Timer,
 }
 
 impl IslandState {
-    fn new(cfg: AppConfig) -> Self {
+    fn new(cfg: AppConfig, monitors: Vec<MonitorBounds>, active_monitor: MonitorBounds) -> Self {
         let (cw, ch) = Self::collapsed_size(&cfg);
         Self {
             hwnd: None,
+            indicator_hwnd: None,
+            indicator_highlight: false,
             backdrop: BackdropKind::Win11Acrylic,
             backdrop_enabled: true,
             scale_factor: 1.0,
             use_pill_region: false,
             corner_radius: 8.0,
 
+            monitors,
+            active_monitor,
+
             cfg,
             visibility: Visibility::Hidden,
             is_playing: false,
+            has_active_audio: false,
             app_in_foreground: false,
             expanded: false,
             pinned: false,
@@ -211,6 +228,7 @@ impl IslandState {
             pause_hide_timer: Timer::default(),
             mixer_poll_timer: Timer::default(),
             edge_sensor_timer: Timer::default(),
+            indicator_timer: Timer::default(),
         }
     }
 
@@ -224,7 +242,7 @@ impl IslandState {
     }
 
     fn target_expanded_h(&self) -> f32 {
-        let mut h = 226.0; // header + divider + device row + master + mic row + mixer header + paddings
+        let mut h = 256.0; // header + divider + device row + master + mic + style/monitor row + mixer header + paddings
         if self.device_menu_open {
             h += (self.device_count.min(5) as f32) * 26.0;
         }
@@ -237,7 +255,7 @@ impl IslandState {
         } else if self.pinned_count > 0 {
             h += (self.pinned_count.min(6) as f32) * 32.0;
         }
-        (h + self.cfg.extra_h).max(210.0)
+        (h + self.cfg.extra_h).max(240.0)
     }
 
     fn target_size(&self) -> (f32, f32) {
@@ -249,7 +267,7 @@ impl IslandState {
     }
 
     fn visible_anchor(&self, target_w: f32, target_h: f32) -> (f32, f32) {
-        let (mon_w, mon_h) = window::primary_monitor_logical_size(self.scale_factor);
+        let (mon_w, mon_h) = self.active_monitor.logical_size(self.scale_factor);
         let default_x = match self.cfg.dock_edge {
             DockEdge::Top | DockEdge::Bottom => (mon_w - target_w) / 2.0,
             DockEdge::Left => EDGE_MARGIN_LOGICAL,
@@ -284,7 +302,7 @@ impl IslandState {
     }
 
     fn hidden_pos(&self, w: f32, h: f32) -> (f32, f32) {
-        let (mon_w, mon_h) = window::primary_monitor_logical_size(self.scale_factor);
+        let (mon_w, mon_h) = self.active_monitor.logical_size(self.scale_factor);
         let (ax, ay) = self.visible_anchor(w, h);
         match self.cfg.dock_edge {
             DockEdge::Top => (ax, -h - 12.0),
@@ -302,19 +320,41 @@ impl IslandState {
         }
     }
 
-    fn target_chrome_opacity(&self) -> f32 {
-        // Для вертикальной пилюли (Left/Right) оставляем фон читаемым.
-        // Для горизонтальной пилюли поверх любой программы остаётся только название трека.
-        if self.app_in_foreground
-            && !self.hovered
-            && !self.expanded
-            && !self.cfg.dock_edge.is_vertical()
-            && self.drag.is_none()
-            && self.resize.is_none()
-        {
-            APP_ACTIVE_OPACITY
+    fn sync_indicator(&self) {
+        let Some(ind) = self.indicator_hwnd else {
+            return;
+        };
+        if self.indicator_highlight || self.visibility == Visibility::Hidden {
+            window::show_indicator_bar(
+                ind,
+                &self.active_monitor,
+                self.cfg.dock_edge,
+                self.edge_center_along(),
+                self.scale_factor,
+                self.indicator_highlight,
+            );
         } else {
-            DESKTOP_OPACITY
+            window::hide_indicator_bar(ind);
+        }
+    }
+
+    fn target_chrome_opacity(&self) -> f32 {
+        match self.cfg.style {
+            // Полностью матовый: фон и Acrylic всегда видны.
+            IslandStyle::Matte => DESKTOP_OPACITY,
+            // Полностью прозрачный: в свёрнутом состоянии остаётся только текст;
+            // при раскрытии/наведении/перетаскивании — читаемое стекло.
+            IslandStyle::Transparent => {
+                if !self.hovered
+                    && !self.expanded
+                    && self.drag.is_none()
+                    && self.resize.is_none()
+                {
+                    APP_ACTIVE_OPACITY
+                } else {
+                    DESKTOP_OPACITY
+                }
+            }
         }
     }
 
@@ -334,6 +374,9 @@ impl IslandState {
         ui.set_position_locked(self.cfg.locked);
         ui.set_is_vertical_pill(self.cfg.dock_edge.is_vertical());
         ui.set_dock_edge_idx(self.cfg.dock_edge.to_index());
+        ui.set_island_style_idx(self.cfg.style.to_index());
+        ui.set_monitor_count(self.monitors.len() as i32);
+        ui.set_active_monitor_idx(self.active_monitor.index as i32);
         ui.set_mixer_open(self.cfg.mixer_open);
         ui.set_device_menu_open(self.device_menu_open);
 
@@ -344,8 +387,9 @@ impl IslandState {
                 window::set_backdrop_enabled(hwnd, self.backdrop, want_backdrop);
             }
 
-            window::position_and_resize_at(
+            window::position_and_resize_on_monitor(
                 hwnd,
+                &self.active_monitor,
                 Some(self.x_pos.value),
                 self.y_pos.value,
                 clamped_w,
@@ -439,6 +483,7 @@ fn start_edge_sensor(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWind
                 }
 
                 if window::is_cursor_in_dock_edge(
+                    &st.active_monitor,
                     st.cfg.dock_edge,
                     st.edge_center_along(),
                     EDGE_HALF_SPAN_LOGICAL,
@@ -504,6 +549,7 @@ fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Island
                             if let Some(hwnd) = st.hwnd {
                                 window::hide_window(hwnd);
                             }
+                            st.sync_indicator();
                             true
                         }
                         _ => false,
@@ -589,6 +635,7 @@ fn reveal_island(
             st.pinned = true;
         }
         st.update_targets();
+        st.sync_indicator();
     }
 
     sync_mixer_poll_timer(state);
@@ -633,8 +680,10 @@ fn schedule_pause_hide(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWi
 
     let st = state.borrow();
     // Автоскрытие при паузе работает только у верхнего края (чтобы не перекрывать вкладки браузера)
-    // и не срабатывает, когда позиция закреплена пользователем или вынесена на боковой/нижний край.
+    // и не срабатывает, когда позиция закреплена пользователем, вынесена на боковой/нижний край
+    // ИЛИ когда сейчас играет любое приложение (медиа или активный аудиопоток WASAPI).
     if st.is_playing
+        || st.has_active_audio
         || st.hovered
         || st.pinned
         || st.expanded
@@ -654,6 +703,7 @@ fn schedule_pause_hide(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWi
             let should_hide = {
                 let st = state_cb.borrow();
                 !st.is_playing
+                    && !st.has_active_audio
                     && !st.hovered
                     && !st.pinned
                     && !st.expanded
@@ -736,6 +786,122 @@ fn toggle_manual_visibility(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Isl
     }
 }
 
+fn flash_indicator(state: &Rc<RefCell<IslandState>>, duration_ms: u64) {
+    {
+        let mut st = state.borrow_mut();
+        st.indicator_highlight = true;
+        st.sync_indicator();
+    }
+    let state_cb = Rc::clone(state);
+    state.borrow().indicator_timer.start(
+        TimerMode::SingleShot,
+        Duration::from_millis(duration_ms),
+        move || {
+            let mut st = state_cb.borrow_mut();
+            st.indicator_highlight = false;
+            st.sync_indicator();
+        },
+    );
+}
+
+fn set_island_style(
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    style: IslandStyle,
+) {
+    let should_animate = {
+        let mut st = state.borrow_mut();
+        st.cfg.style = style;
+        st.cfg.save();
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_island_style_idx(style.to_index());
+        }
+        st.update_targets();
+        matches!(st.visibility, Visibility::Visible | Visibility::Showing)
+    };
+
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.set_style_checked(style);
+        }
+    });
+
+    if should_animate {
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn set_monitor_by_device(
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    device_name: &str,
+) {
+    let (active_dev, active_idx, count, was_hidden) = {
+        let mut st = state.borrow_mut();
+        st.monitors = window::enumerate_monitors();
+        let target = st
+            .monitors
+            .iter()
+            .find(|m| m.device_name.eq_ignore_ascii_case(device_name))
+            .cloned()
+            .unwrap_or_else(|| st.monitors[0].clone());
+        st.active_monitor = target.clone();
+        st.cfg.monitor_device = if target.is_primary {
+            None
+        } else {
+            Some(target.device_name.clone())
+        };
+        st.cfg.custom_x = None;
+        st.cfg.custom_y = None;
+        st.cfg.save();
+        st.update_targets();
+        let (ax, ay) = st.visible_anchor(st.width.target, st.height.target);
+        if matches!(st.visibility, Visibility::Visible | Visibility::Showing) {
+            st.x_pos.snap(ax);
+            st.y_pos.snap(ay);
+            if let Some(ui) = ui_weak.upgrade() {
+                st.apply_geometry(&ui);
+            }
+        }
+        (
+            target.device_name,
+            target.index,
+            st.monitors.len(),
+            st.visibility == Visibility::Hidden,
+        )
+    };
+
+    if let Some(ui) = ui_weak.upgrade() {
+        ui.set_monitor_count(count as i32);
+        ui.set_active_monitor_idx(active_idx as i32);
+    }
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.set_monitor_checked(&active_dev);
+        }
+    });
+
+    flash_indicator(state, 2200);
+    if was_hidden {
+        start_edge_sensor(state, ui_weak);
+    } else {
+        ensure_spring_running(state, ui_weak);
+    }
+}
+
+fn cycle_monitor(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let next_dev = {
+        let mut st = state.borrow_mut();
+        st.monitors = window::enumerate_monitors();
+        if st.monitors.len() < 2 {
+            return;
+        }
+        let next_idx = (st.active_monitor.index + 1) % st.monitors.len();
+        st.monitors[next_idx].device_name.clone()
+    };
+    set_monitor_by_device(state, ui_weak, &next_dev);
+}
+
 fn set_dock_edge(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, edge: DockEdge) {
     let was_hidden = {
         let mut st = state.borrow_mut();
@@ -744,6 +910,7 @@ fn set_dock_edge(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>,
         st.cfg.custom_y = None;
         st.cfg.save();
         st.update_targets();
+        st.sync_indicator();
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_dock_edge_idx(edge.to_index());
             ui.set_is_vertical_pill(edge.is_vertical());
@@ -786,26 +953,35 @@ fn set_position_locked(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWi
 }
 
 fn reset_layout(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
-    {
+    let primary_dev = {
         let mut st = state.borrow_mut();
         st.drag = None;
         st.resize = None;
         st.cfg.reset();
+        st.monitors = window::enumerate_monitors();
+        st.active_monitor = st.monitors[0].clone();
         st.update_targets();
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_position_locked(false);
             ui.set_dock_edge_idx(DockEdge::Top.to_index());
             ui.set_is_vertical_pill(false);
+            ui.set_island_style_idx(IslandStyle::Matte.to_index());
+            ui.set_monitor_count(st.monitors.len() as i32);
+            ui.set_active_monitor_idx(0);
             ui.set_mixer_open(false);
         }
-    }
+        st.active_monitor.device_name.clone()
+    };
     UI_HANDLES.with(|cell| {
         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
             tray.lock_item.set_checked(false);
             tray.set_dock_edge_checked(DockEdge::Top);
+            tray.set_style_checked(IslandStyle::Matte);
+            tray.set_monitor_checked(&primary_dev);
         }
     });
     reveal_island(state, ui_weak, true, true);
+    flash_indicator(state, 2200);
 }
 
 fn sync_apps_model(model: &Rc<VecModel<AudioAppItem>>, items: Vec<AudioAppItem>) {
@@ -1012,14 +1188,35 @@ fn apply_mixer_update(
         .collect();
     sync_devices_model(devices_model, dev_items);
 
-    {
+    let (became_active, should_maybe_hide) = {
         let mut st = state.borrow_mut();
+        let active_now = snap.apps.iter().any(|a| a.active && !a.muted);
+        let prev_active = st.has_active_audio;
+        st.has_active_audio = active_now;
         st.selected_device_id = snap.selected_device_id;
         st.device_count = snap.devices.len();
         st.last_apps = snap.apps;
-    }
+
+        if active_now && !prev_active {
+            st.pause_hide_timer.stop();
+            (
+                matches!(st.visibility, Visibility::Hidden | Visibility::Hiding),
+                false,
+            )
+        } else if !active_now && prev_active && !st.is_playing {
+            (false, true)
+        } else {
+            (false, false)
+        }
+    };
 
     rebuild_app_models(state, apps_model, pinned_model, ui_weak);
+
+    if became_active {
+        reveal_island(state, ui_weak, false, false);
+    } else if should_maybe_hide {
+        schedule_pause_hide(state, ui_weak);
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1037,32 +1234,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_pinned_apps(pinned_apps_model.clone().into());
     ui.set_audio_devices(devices_model.clone().into());
 
+    let just_installed = std::env::args()
+        .skip(1)
+        .any(|a| a.eq_ignore_ascii_case("--installed"));
+
     let loaded_cfg = AppConfig::load();
+    let monitors = window::enumerate_monitors();
+    let active_monitor = window::resolve_monitor(loaded_cfg.monitor_device.as_deref());
     let initial_locked = loaded_cfg.locked;
     let initial_edge = loaded_cfg.dock_edge;
+    let initial_style = loaded_cfg.style;
     ui.set_position_locked(initial_locked);
     ui.set_dock_edge_idx(initial_edge.to_index());
     ui.set_is_vertical_pill(initial_edge.is_vertical());
+    ui.set_island_style_idx(initial_style.to_index());
+    ui.set_monitor_count(monitors.len() as i32);
+    ui.set_active_monitor_idx(active_monitor.index as i32);
     ui.set_mixer_open(loaded_cfg.mixer_open);
 
-    let state = Rc::new(RefCell::new(IslandState::new(loaded_cfg)));
+    let active_mon_dev = active_monitor.device_name.clone();
+    let state = Rc::new(RefCell::new(IslandState::new(
+        loaded_cfg,
+        monitors.clone(),
+        active_monitor,
+    )));
 
     // --- Системный трей ---
     let initial_autostart = autostart::is_enabled();
     let ui_tray = ui_weak.clone();
-    let tray_handles = tray::init_tray(initial_autostart, initial_locked, initial_edge, move |action| {
-        match action {
-            TrayAction::ToggleVisibility => {
-                let ui_cb = ui_tray.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(st) =
-                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                    {
-                        toggle_manual_visibility(&st, &ui_cb);
-                    }
-                });
-            }
-            TrayAction::SetDockEdge(edge) => {
+    let tray_handles = tray::init_tray(
+        initial_autostart,
+        initial_locked,
+        initial_edge,
+        initial_style,
+        &monitors,
+        &active_mon_dev,
+        move |action| {
+            match action {
+                TrayAction::ToggleVisibility => {
+                    let ui_cb = ui_tray.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            toggle_manual_visibility(&st, &ui_cb);
+                        }
+                    });
+                }
+                TrayAction::SetStyle(style) => {
+                    let ui_cb = ui_tray.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            set_island_style(&st, &ui_cb, style);
+                        }
+                    });
+                }
+                TrayAction::SetMonitor(dev) => {
+                    let ui_cb = ui_tray.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            set_monitor_by_device(&st, &ui_cb, &dev);
+                        }
+                    });
+                }
+                TrayAction::SetDockEdge(edge) => {
                 let ui_cb = ui_tray.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(st) =
@@ -1170,13 +1409,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st = Rc::clone(&state);
         let ui_cb = ui_weak.clone();
         ui.on_toggle_expand(move || {
-            let (is_expanded, is_playing) = {
+            let (is_expanded, keep_visible) = {
                 let s = st.borrow();
-                (s.expanded, s.is_playing)
+                (s.expanded, s.is_playing || s.has_active_audio)
             };
             if is_expanded {
                 st.borrow_mut().pinned = false;
-                if is_playing {
+                if keep_visible {
                     set_expanded(&st, &ui_cb, false);
                 } else {
                     start_hiding(&st, &ui_cb);
@@ -1202,6 +1441,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ui_cb = ui_weak.clone();
         ui.on_set_dock_edge(move |idx| {
             set_dock_edge(&st, &ui_cb, DockEdge::from_index(idx));
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_set_island_style(move |idx| {
+            set_island_style(&st, &ui_cb, IslandStyle::from_index(idx));
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        let ui_cb = ui_weak.clone();
+        ui.on_cycle_monitor(move || {
+            cycle_monitor(&st, &ui_cb);
         });
     }
 
@@ -1269,13 +1524,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // --- Перетаскивание ---
+    // --- Перетаскивание (в т.ч. между мониторами в расширенном режиме) ---
     {
         let st = Rc::clone(&state);
         ui.on_drag_started(move || {
             let mut s = st.borrow_mut();
             if s.cfg.locked {
-                if let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) {
+                if let Some((cx, cy)) =
+                    window::current_cursor_logical_on(&s.active_monitor, s.scale_factor)
+                {
                     s.drag = Some(DragSession {
                         start_cursor_x: cx,
                         start_cursor_y: cy,
@@ -1289,8 +1546,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.pause_hide_timer.stop();
             s.collapse_timer.stop();
             s.anim_timer.stop();
+            s.monitors = window::enumerate_monitors();
 
-            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+            let Some((cx, cy)) =
+                window::current_cursor_logical_on(&s.active_monitor, s.scale_factor)
+            else {
                 return;
             };
             s.drag = Some(DragSession {
@@ -1317,7 +1577,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(mut drag) = s.drag else {
                 return;
             };
-            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+            let Some((px, py)) = window::current_cursor_physical() else {
+                return;
+            };
+
+            // Если курсор переехал на другой монитор — сразу переносим островок на него.
+            let mut switched_monitor: Option<String> = None;
+            if !s.active_monitor.contains_px(px, py) {
+                if let Some(target_mon) =
+                    s.monitors.iter().find(|m| m.contains_px(px, py)).cloned()
+                {
+                    s.active_monitor = target_mon.clone();
+                    s.cfg.monitor_device = if target_mon.is_primary {
+                        None
+                    } else {
+                        Some(target_mon.device_name.clone())
+                    };
+                    switched_monitor = Some(target_mon.device_name.clone());
+                    let scale = s.scale_factor.max(1.0);
+                    let ncx = (px - target_mon.left) as f32 / scale;
+                    let ncy = (py - target_mon.top) as f32 / scale;
+                    drag.start_cursor_x = ncx;
+                    drag.start_cursor_y = ncy;
+                    drag.start_win_x = ncx - s.width.value / 2.0;
+                    drag.start_win_y = ncy - s.height.value / 2.0;
+                    drag.moved = true;
+                    s.drag = Some(drag);
+                }
+            }
+
+            let Some((cx, cy)) =
+                window::current_cursor_logical_on(&s.active_monitor, s.scale_factor)
+            else {
                 return;
             };
 
@@ -1329,7 +1620,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drag.moved = true;
             s.drag = Some(drag);
 
-            let (mon_w, mon_h) = window::primary_monitor_logical_size(s.scale_factor);
+            let (mon_w, mon_h) = s.active_monitor.logical_size(s.scale_factor);
 
             // Автоматически определяем и сразу переключаем сторону экрана во время перетаскивания.
             let mut switched_edge = None;
@@ -1343,7 +1634,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let (nw, nh) = IslandState::collapsed_size(&s.cfg);
                         s.width.snap(nw);
                         s.height.snap(nh);
-                        // Центрируем переориентированную пилюлю прямо под курсором, чтобы не прыгала.
                         drag.start_win_x = cx - nw / 2.0 - dx;
                         drag.start_win_y = cy - nh / 2.0 - dy;
                         s.drag = Some(drag);
@@ -1363,10 +1653,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.apply_geometry(&ui);
             drop(s);
 
-            if let Some(edge) = switched_edge {
+            if switched_edge.is_some() || switched_monitor.is_some() {
                 UI_HANDLES.with(|cell| {
                     if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                        tray.set_dock_edge_checked(edge);
+                        if let Some(edge) = switched_edge {
+                            tray.set_dock_edge_checked(edge);
+                        }
+                        if let Some(ref dev) = switched_monitor {
+                            tray.set_monitor_checked(dev);
+                        }
                     }
                 });
             }
@@ -1382,7 +1677,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let moved = s.drag.take().is_some_and(|d| d.moved);
                 let mut edge_to_sync = None;
                 if moved && !s.cfg.locked {
-                    let (mon_w, mon_h) = window::primary_monitor_logical_size(s.scale_factor);
+                    let (mon_w, mon_h) = s.active_monitor.logical_size(s.scale_factor);
                     let cur_x = s.x_pos.value;
                     let cur_y = s.y_pos.value;
                     let center_x = cur_x + s.width.value / 2.0;
@@ -1393,7 +1688,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         s.cfg.dock_edge = near_edge;
                         edge_to_sync = Some(near_edge);
-                        // Прижимаем островок ровно к выбранному краю, сохраняя позицию вдоль него.
                         match near_edge {
                             DockEdge::Top | DockEdge::Bottom => {
                                 s.cfg.custom_x = Some(cur_x);
@@ -1405,7 +1699,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     } else {
-                        // Даже если отпустили в центре, обнуляем перпендикулярный сдвиг для текущего края.
                         match s.cfg.dock_edge {
                             DockEdge::Top | DockEdge::Bottom => {
                                 s.cfg.custom_x = Some(cur_x);
@@ -1452,7 +1745,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.collapse_timer.stop();
             s.anim_timer.stop();
 
-            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+            let Some((cx, cy)) =
+                window::current_cursor_logical_on(&s.active_monitor, s.scale_factor)
+            else {
                 return;
             };
             s.resize = Some(ResizeSession {
@@ -1475,7 +1770,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(resize) = s.resize else {
                 return;
             };
-            let Some((cx, cy)) = window::current_cursor_logical(s.scale_factor) else {
+            let Some((cx, cy)) =
+                window::current_cursor_logical_on(&s.active_monitor, s.scale_factor)
+            else {
                 return;
             };
 
@@ -1598,11 +1895,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     BackdropKind::LegacyAcrylic => (true, 18.0),
                 };
 
+                let ind_hwnd = window::create_indicator_window();
                 let scale = winit_win.scale_factor() as f32;
                 let fg_active = window::is_foreground_app_active(hwnd);
                 {
                     let mut st = state_init.borrow_mut();
                     st.hwnd = Some(hwnd);
+                    st.indicator_hwnd = ind_hwnd;
                     st.backdrop = backdrop;
                     st.backdrop_enabled = true;
                     st.scale_factor = scale;
@@ -1619,7 +1918,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     st.opacity.snap(0.0);
                     st.chrome_opacity.snap(0.0);
 
-                    if st.is_playing || st.cfg.locked || st.cfg.dock_edge != DockEdge::Top {
+                    if just_installed
+                        || st.is_playing
+                        || st.has_active_audio
+                        || st.cfg.locked
+                        || st.cfg.dock_edge != DockEdge::Top
+                    {
                         st.visibility = Visibility::Showing;
                         st.update_targets();
                         st.apply_geometry(&ui);
@@ -1630,8 +1934,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         window::hide_window(hwnd);
                         start_hidden = true;
                     }
+                    st.sync_indicator();
                 }
             }
+        }
+
+        if just_installed {
+            flash_indicator(&state_init, INDICATOR_HIGHLIGHT_MS);
         }
 
         if start_hidden {
@@ -1687,19 +1996,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             TimerMode::SingleShot,
                             Duration::from_millis(COLLAPSE_GRACE_MS),
                             move || {
-                                let (collapse, is_playing) = {
+                                let (collapse, keep_visible) = {
                                     let st = st_timer.borrow();
                                     (
                                         !st.hovered
                                             && !st.pinned
                                             && st.drag.is_none()
                                             && st.resize.is_none(),
-                                        st.is_playing,
+                                        st.is_playing || st.has_active_audio,
                                     )
                                 };
                                 if collapse {
                                     set_expanded(&st_timer, &ui_timer, false);
-                                    if !is_playing {
+                                    if !keep_visible {
                                         schedule_pause_hide(&st_timer, &ui_timer);
                                     }
                                 }

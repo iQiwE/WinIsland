@@ -1,11 +1,14 @@
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::DockEdge;
+use crate::config::{DockEdge, IslandStyle};
+use crate::window::MonitorBounds;
 
 pub enum TrayAction {
     ToggleVisibility,
     SetDockEdge(DockEdge),
+    SetStyle(IslandStyle),
+    SetMonitor(String),
     ToggleLock,
     ResetLayout,
     ToggleAutostart,
@@ -20,6 +23,9 @@ pub struct TrayHandles {
     pub dock_bottom: CheckMenuItem,
     pub dock_left: CheckMenuItem,
     pub dock_right: CheckMenuItem,
+    pub style_matte: CheckMenuItem,
+    pub style_transparent: CheckMenuItem,
+    pub monitor_items: Vec<(String, CheckMenuItem)>,
 }
 
 impl TrayHandles {
@@ -29,13 +35,28 @@ impl TrayHandles {
         self.dock_left.set_checked(edge == DockEdge::Left);
         self.dock_right.set_checked(edge == DockEdge::Right);
     }
+
+    pub fn set_style_checked(&self, style: IslandStyle) {
+        self.style_matte.set_checked(style == IslandStyle::Matte);
+        self.style_transparent
+            .set_checked(style == IslandStyle::Transparent);
+    }
+
+    pub fn set_monitor_checked(&self, device_name: &str) {
+        for (dev, item) in &self.monitor_items {
+            item.set_checked(dev.eq_ignore_ascii_case(device_name));
+        }
+    }
 }
 
-/// Создаёт иконку в системном трее с подменю выбора края экрана и пунктами управления.
+/// Создаёт иконку в системном трее с подменю выбора края экрана, стиля, монитора и пунктов управления.
 pub fn init_tray<F>(
     autostart_enabled: bool,
     position_locked: bool,
     dock_edge: DockEdge,
+    style: IslandStyle,
+    monitors: &[MonitorBounds],
+    active_monitor_device: &str,
     on_action: F,
 ) -> Result<TrayHandles, String>
 where
@@ -44,6 +65,19 @@ where
     let menu = Menu::new();
 
     let toggle_item = MenuItem::new("Показать / Скрыть (Alt+Shift+I)", true, None);
+
+    let style_menu = Submenu::new("Стиль островка", true);
+    let style_matte = CheckMenuItem::new("Матовый (Acrylic)", true, style == IslandStyle::Matte, None);
+    let style_transparent = CheckMenuItem::new(
+        "Полностью прозрачный",
+        true,
+        style == IslandStyle::Transparent,
+        None,
+    );
+    style_menu.append(&style_matte).map_err(|e| e.to_string())?;
+    style_menu
+        .append(&style_transparent)
+        .map_err(|e| e.to_string())?;
 
     let dock_menu = Submenu::new("Закрепить у края", true);
     let dock_top = CheckMenuItem::new("Сверху", true, dock_edge == DockEdge::Top, None);
@@ -55,6 +89,22 @@ where
     dock_menu.append(&dock_left).map_err(|e| e.to_string())?;
     dock_menu.append(&dock_right).map_err(|e| e.to_string())?;
 
+    let mut monitor_items: Vec<(String, CheckMenuItem)> = Vec::new();
+    let mut monitor_ids: Vec<(tray_icon::menu::MenuId, String)> = Vec::new();
+    let monitor_menu = if monitors.len() > 1 {
+        let sub = Submenu::new("Монитор (расширенный)", true);
+        for m in monitors {
+            let checked = m.device_name.eq_ignore_ascii_case(active_monitor_device);
+            let item = CheckMenuItem::new(&m.label, true, checked, None);
+            sub.append(&item).map_err(|e| e.to_string())?;
+            monitor_ids.push((item.id().clone(), m.device_name.clone()));
+            monitor_items.push((m.device_name.clone(), item));
+        }
+        Some(sub)
+    } else {
+        None
+    };
+
     let lock_item = CheckMenuItem::new("Закрепить позицию и размер", true, position_locked, None);
     let reset_item = MenuItem::new("Сбросить позицию и размер", true, None);
     let separator_top = PredefinedMenuItem::separator();
@@ -63,7 +113,11 @@ where
     let quit_item = MenuItem::new("Выход", true, None);
 
     menu.append(&toggle_item).map_err(|e| e.to_string())?;
+    menu.append(&style_menu).map_err(|e| e.to_string())?;
     menu.append(&dock_menu).map_err(|e| e.to_string())?;
+    if let Some(ref sub) = monitor_menu {
+        menu.append(sub).map_err(|e| e.to_string())?;
+    }
     menu.append(&lock_item).map_err(|e| e.to_string())?;
     menu.append(&reset_item).map_err(|e| e.to_string())?;
     menu.append(&separator_top).map_err(|e| e.to_string())?;
@@ -72,6 +126,8 @@ where
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
     let toggle_id = toggle_item.id().clone();
+    let matte_id = style_matte.id().clone();
+    let trans_id = style_transparent.id().clone();
     let top_id = dock_top.id().clone();
     let bottom_id = dock_bottom.id().clone();
     let left_id = dock_left.id().clone();
@@ -88,6 +144,10 @@ where
             on_action(TrayAction::ToggleAutostart);
         } else if event.id == toggle_id {
             on_action(TrayAction::ToggleVisibility);
+        } else if event.id == matte_id {
+            on_action(TrayAction::SetStyle(IslandStyle::Matte));
+        } else if event.id == trans_id {
+            on_action(TrayAction::SetStyle(IslandStyle::Transparent));
         } else if event.id == top_id {
             on_action(TrayAction::SetDockEdge(DockEdge::Top));
         } else if event.id == bottom_id {
@@ -100,6 +160,8 @@ where
             on_action(TrayAction::ToggleLock);
         } else if event.id == reset_id {
             on_action(TrayAction::ResetLayout);
+        } else if let Some((_, dev)) = monitor_ids.iter().find(|(id, _)| *id == event.id) {
+            on_action(TrayAction::SetMonitor(dev.clone()));
         }
     })));
 
@@ -120,6 +182,9 @@ where
         dock_bottom,
         dock_left,
         dock_right,
+        style_matte,
+        style_transparent,
+        monitor_items,
     })
 }
 

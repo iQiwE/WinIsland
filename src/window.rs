@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::window::Window as WinitWindow;
-use windows::core::PCSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::{w, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
     DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -13,10 +13,10 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
+    SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -25,12 +25,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, IsIconic,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, HWND_TOPMOST,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DefWindowProcW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, IsIconic, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const NO_ACTIVATE_SUBCLASS_ID: usize = 0x5749_4E49; // "WINI"
@@ -38,6 +41,7 @@ const HOTKEY_TOGGLE_ID: i32 = 1;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+const MONITORINFOF_PRIMARY: u32 = 1;
 
 static HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static FOREGROUND_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -87,7 +91,18 @@ where
     let _ = HOTKEY_CALLBACK.set(Box::new(on_hotkey));
 
     unsafe {
-        // 1. Extended-стили: поверх всех окон, toolwindow (без иконки на таскбаре), без активации.
+        // 1. Обычные стили: чистый WS_POPUP без системного заголовка/кнопки закрытия «×».
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let strip_mask = WS_CAPTION.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_THICKFRAME.0
+            | WS_BORDER.0;
+        let new_style = (style & !strip_mask) | WS_POPUP.0;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+
+        // 2. Extended-стили: поверх всех окон, toolwindow (без иконки на таскбаре), без активации.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let new_ex_style = (ex_style
             | WS_EX_TOPMOST.0
@@ -95,6 +110,16 @@ where
             | WS_EX_NOACTIVATE.0)
             & !WS_EX_APPWINDOW.0;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
+
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
 
         // 2. Сабклассинг WM_MOUSEACTIVATE -> MA_NOACTIVATE и обработка глобального WM_HOTKEY.
         let _ = SetWindowSubclass(hwnd, Some(no_activate_subclass), NO_ACTIVATE_SUBCLASS_ID, 0);
@@ -161,56 +186,147 @@ where
     }
 }
 
-/// Возвращает логические размеры основного монитора `(width, height)`.
-pub fn primary_monitor_logical_size(scale_factor: f32) -> (f32, f32) {
-    let scale = scale_factor.max(1.0);
-    unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let mon = info.rcMonitor;
-            (
-                (mon.right - mon.left) as f32 / scale,
-                (mon.bottom - mon.top) as f32 / scale,
-            )
-        } else {
-            (1920.0, 1080.0)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorBounds {
+    pub index: usize,
+    pub label: String,
+    pub device_name: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub is_primary: bool,
+}
+
+impl MonitorBounds {
+    pub fn primary_fallback() -> Self {
+        Self {
+            index: 0,
+            label: "Монитор 1 (основной)".to_string(),
+            device_name: String::new(),
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            is_primary: true,
         }
+    }
+
+    pub fn logical_size(&self, scale_factor: f32) -> (f32, f32) {
+        let scale = scale_factor.max(1.0);
+        (
+            (self.right - self.left).max(1) as f32 / scale,
+            (self.bottom - self.top).max(1) as f32 / scale,
+        )
+    }
+
+    pub fn contains_px(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 }
 
-/// Возвращает глобальную позицию курсора в логических координатах относительно основного монитора.
-pub fn current_cursor_logical(scale_factor: f32) -> Option<(f32, f32)> {
-    let scale = scale_factor.max(1.0);
+unsafe extern "system" fn enum_monitors_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _lprect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<MonitorBounds>);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+        let rc = info.monitorInfo.rcMonitor;
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let dev_len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device_name = String::from_utf16_lossy(&info.szDevice[..dev_len]);
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        list.push(MonitorBounds {
+            index: 0,
+            label: format!("{w}×{h}"),
+            device_name,
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+            is_primary,
+        });
+    }
+    BOOL::from(true)
+}
+
+/// Перечисляет все подключённые мониторы (режим «Расширенный»).
+/// Основной монитор всегда идёт первым.
+pub fn enumerate_monitors() -> Vec<MonitorBounds> {
+    let mut list: Vec<MonitorBounds> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_proc),
+            LPARAM(&mut list as *mut _ as isize),
+        );
+    }
+    if list.is_empty() {
+        return vec![MonitorBounds::primary_fallback()];
+    }
+    list.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.left.cmp(&b.left))
+            .then_with(|| a.top.cmp(&b.top))
+    });
+    for (i, m) in list.iter_mut().enumerate() {
+        m.index = i;
+        let suffix = if m.is_primary { ", основн." } else { "" };
+        m.label = format!("Монитор {} ({}{})", i + 1, m.label, suffix);
+    }
+    list
+}
+
+/// Возвращает выбранный монитор по имени устройства или основной монитор.
+pub fn resolve_monitor(device_name: Option<&str>) -> MonitorBounds {
+    let list = enumerate_monitors();
+    if let Some(target) = device_name {
+        if let Some(found) = list
+            .iter()
+            .find(|m| !m.device_name.is_empty() && m.device_name.eq_ignore_ascii_case(target))
+        {
+            return found.clone();
+        }
+    }
+    list.into_iter()
+        .next()
+        .unwrap_or_else(MonitorBounds::primary_fallback)
+}
+
+/// Возвращает глобальную позицию курсора в физических пикселях.
+pub fn current_cursor_physical() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
             return None;
         }
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let mon = info.rcMonitor;
-            Some((
-                (pt.x - mon.left) as f32 / scale,
-                (pt.y - mon.top) as f32 / scale,
-            ))
-        } else {
-            Some((pt.x as f32 / scale, pt.y as f32 / scale))
-        }
+        Some((pt.x, pt.y))
     }
 }
 
-/// Позиционирует островок по заданным логическим координатам относительно основного монитора
+/// Возвращает глобальную позицию курсора в логических координатах относительно указанного монитора.
+pub fn current_cursor_logical_on(mon: &MonitorBounds, scale_factor: f32) -> Option<(f32, f32)> {
+    let scale = scale_factor.max(1.0);
+    let (px, py) = current_cursor_physical()?;
+    Some(((px - mon.left) as f32 / scale, (py - mon.top) as f32 / scale))
+}
+
+/// Позиционирует островок на выбранном мониторе по заданным логическим координатам
 /// (если `x_logical == None`, центрирует по горизонтали), не активируя окно.
-pub fn position_and_resize_at(
+pub fn position_and_resize_on_monitor(
     hwnd: HWND,
+    mon: &MonitorBounds,
     x_logical: Option<f32>,
     y_logical: f32,
     logical_w: f32,
@@ -224,30 +340,19 @@ pub fn position_and_resize_at(
     let h_px = (logical_h * scale).round().max(1.0) as i32;
     let y_off_px = (y_logical * scale).round() as i32;
 
+    let mon_w = mon.right - mon.left;
+    let x_px = match x_logical {
+        Some(xl) => mon.left + (xl * scale).round() as i32,
+        None => mon.left + (mon_w - w_px) / 2,
+    };
+    let y_px = mon.top + y_off_px;
+
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-
-        let (x, y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let mon = info.rcMonitor;
-            let mon_w = mon.right - mon.left;
-            let x_px = match x_logical {
-                Some(xl) => mon.left + (xl * scale).round() as i32,
-                None => mon.left + (mon_w - w_px) / 2,
-            };
-            (x_px, mon.top + y_off_px)
-        } else {
-            (x_logical.unwrap_or(0.0).round() as i32, y_off_px)
-        };
-
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            x,
-            y,
+            x_px,
+            y_px,
             w_px,
             h_px,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER,
@@ -447,8 +552,9 @@ pub fn show_window_no_activate(hwnd: HWND) {
 use crate::config::DockEdge;
 
 /// Проверяет, находится ли курсор в узкой зоне (по умолчанию 3 px) у заданного края экрана
-/// (`Top`, `Bottom`, `Left`, `Right`). Игнорируется при зажатой ЛКМ.
+/// на указанном мониторе (`Top`, `Bottom`, `Left`, `Right`). Игнорируется при зажатой ЛКМ.
 pub fn is_cursor_in_dock_edge(
+    mon: &MonitorBounds,
     edge: DockEdge,
     center_along_logical: Option<f32>,
     half_span_logical: f32,
@@ -465,16 +571,6 @@ pub fn is_cursor_in_dock_edge(
             return false;
         }
 
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return false;
-        }
-
-        let mon = info.rcMonitor;
         let half_span_px = (half_span_logical * scale).round() as i32;
 
         match edge {
@@ -503,6 +599,121 @@ pub fn is_cursor_in_dock_edge(
                 near_edge && (pt.y - center_y).abs() <= half_span_px
             }
         }
+    }
+}
+
+/// Создаёт тонкую некликабельную (click-through) полосочку-индикатор на краю экрана,
+/// чтобы пользователь всегда видел, где находится островок (особенно после установки или при автоскрытии).
+pub fn create_indicator_window() -> Option<HWND> {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let class_name = w!("WinIslandEdgeIndicator");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(indicator_wnd_proc),
+            hInstance: hinst,
+            hbrBackground: CreateSolidBrush(COLORREF(0x00A5_E56C)), // #6ce5a5 (BGR)
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name,
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            84,
+            4,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .ok()?;
+
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 175, LWA_ALPHA);
+        Some(hwnd)
+    }
+}
+
+unsafe extern "system" fn indicator_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Показывает и позиционирует полосочку-индикатор ровно на том краю и мониторе,
+/// где сейчас находится островок.
+pub fn show_indicator_bar(
+    ind_hwnd: HWND,
+    mon: &MonitorBounds,
+    edge: DockEdge,
+    center_along_logical: Option<f32>,
+    scale_factor: f32,
+    bright: bool,
+) {
+    let scale = scale_factor.max(1.0);
+    let len_px = ((if bright { 120.0 } else { 78.0 }) * scale).round() as i32;
+    let thick_px = ((if bright { 5.0 } else { 3.5 }) * scale).round().max(3.0) as i32;
+    let edge_gap = (2.0 * scale).round() as i32;
+
+    let (x, y, w, h) = match edge {
+        DockEdge::Top | DockEdge::Bottom => {
+            let cx = match center_along_logical {
+                Some(c) => mon.left + (c * scale).round() as i32,
+                None => mon.left + (mon.right - mon.left) / 2,
+            };
+            let yy = if edge == DockEdge::Top {
+                mon.top + edge_gap
+            } else {
+                mon.bottom - thick_px - edge_gap
+            };
+            (cx - len_px / 2, yy, len_px, thick_px)
+        }
+        DockEdge::Left | DockEdge::Right => {
+            let cy = match center_along_logical {
+                Some(c) => mon.top + (c * scale).round() as i32,
+                None => mon.top + (mon.bottom - mon.top) / 2,
+            };
+            let xx = if edge == DockEdge::Left {
+                mon.left + edge_gap
+            } else {
+                mon.right - thick_px - edge_gap
+            };
+            (xx, cy - len_px / 2, thick_px, len_px)
+        }
+    };
+
+    let alpha: u8 = if bright { 235 } else { 155 };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(ind_hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        let _ = SetWindowPos(
+            ind_hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let diam = thick_px.max(2);
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
+        if !rgn.is_invalid() && SetWindowRgn(ind_hwnd, rgn, true) == 0 {
+            let _ = DeleteObject(rgn);
+        }
+        let _ = ShowWindow(ind_hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+pub fn hide_indicator_bar(ind_hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(ind_hwnd, SW_HIDE);
     }
 }
 
