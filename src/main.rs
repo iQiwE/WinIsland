@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use config::{
-    AppConfig, DockEdge, IslandStyle, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W,
+    AppConfig, DockEdge, IslandStyle, Language, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W,
     MIN_EXTRA_H,
 };
 use media::{CoverUpdate, MediaController, MediaUpdate};
@@ -389,6 +389,7 @@ impl IslandState {
         ui.set_is_vertical_pill(self.cfg.dock_edge.is_vertical());
         ui.set_dock_edge_idx(self.cfg.dock_edge.to_index());
         ui.set_island_style_idx(self.cfg.style.to_index());
+        ui.set_lang_idx(self.cfg.lang.to_index());
         ui.set_monitor_count(self.monitors.len() as i32);
         ui.set_active_monitor_idx(self.active_monitor.index as i32);
         ui.set_mixer_open(self.cfg.mixer_open);
@@ -800,19 +801,40 @@ fn toggle_manual_visibility(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Isl
     }
 }
 
+fn set_language(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, lang: Language) {
+    let avail_ver = {
+        let mut st = state.borrow_mut();
+        st.cfg.lang = lang;
+        st.cfg.save();
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_lang_idx(lang.to_index());
+        }
+        st.available_update.as_ref().map(|u| u.version.clone())
+    };
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.apply_language(lang, avail_ver.as_deref());
+        }
+    });
+}
+
 fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
-    {
+    let lang = {
         let mut st = state.borrow_mut();
         if st.update_busy {
             return;
         }
         st.update_busy = true;
-    }
+        st.cfg.lang
+    };
 
     if manual {
         UI_HANDLES.with(|cell| {
             if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                tray.set_update_text("Проверка обновлений...");
+                tray.set_update_text(match lang {
+                    Language::En => "Checking for updates...",
+                    Language::Ru => "Проверка обновлений...",
+                });
             }
         });
     }
@@ -825,21 +847,28 @@ fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
             else {
                 return;
             };
-            state_rc.borrow_mut().update_busy = false;
+            let cur_lang = {
+                let mut s = state_rc.borrow_mut();
+                s.update_busy = false;
+                s.cfg.lang
+            };
             match result {
                 Ok(Some(info)) => {
                     let ver = info.version.clone();
                     state_rc.borrow_mut().available_update = Some(info);
                     UI_HANDLES.with(|cell| {
                         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                            tray.set_update_available(&ver);
+                            tray.set_update_available(&ver, cur_lang);
                         }
                     });
                 }
                 Ok(None) if manual => {
                     UI_HANDLES.with(|cell| {
                         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                            tray.set_update_text("Установлена последняя версия");
+                            tray.set_update_text(match cur_lang {
+                                Language::En => "Up to date",
+                                Language::Ru => "Установлена последняя версия",
+                            });
                         }
                     });
                     state_rc.borrow().update_reset_timer.start(
@@ -848,9 +877,14 @@ fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
                         || {
                             UI_HANDLES.with(|cell| {
                                 if let Some(h) = cell.borrow().as_ref() {
-                                    if h.state.borrow().available_update.is_none() {
+                                    let st = h.state.borrow();
+                                    if st.available_update.is_none() {
+                                        let txt = match st.cfg.lang {
+                                            Language::En => "Check for Updates",
+                                            Language::Ru => "Проверить обновления",
+                                        };
                                         if let Some(tray) = h.tray.as_ref() {
-                                            tray.set_update_text("Проверить обновления");
+                                            tray.set_update_text(txt);
                                         }
                                     }
                                 }
@@ -861,7 +895,10 @@ fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
                 Err(_) if manual => {
                     UI_HANDLES.with(|cell| {
                         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                            tray.set_update_text("Ошибка проверки (нажмите снова)");
+                            tray.set_update_text(match cur_lang {
+                                Language::En => "Check failed (retry)",
+                                Language::Ru => "Ошибка проверки (нажмите снова)",
+                            });
                         }
                     });
                 }
@@ -872,24 +909,27 @@ fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
 }
 
 fn handle_update_menu_click(state: &Rc<RefCell<IslandState>>) {
-    let maybe_info = {
+    let (maybe_info, lang) = {
         let mut st = state.borrow_mut();
         if st.update_busy {
             return;
         }
-        if let Some(info) = st.available_update.clone() {
+        let info = st.available_update.clone();
+        if info.is_some() {
             st.update_busy = true;
-            Some(info)
-        } else {
-            None
         }
+        (info, st.cfg.lang)
     };
 
     if let Some(info) = maybe_info {
         let ver = info.version.clone();
         UI_HANDLES.with(|cell| {
             if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                tray.set_update_text(&format!("Загрузка {ver}..."));
+                let txt = match lang {
+                    Language::En => format!("Downloading {ver}..."),
+                    Language::Ru => format!("Загрузка {ver}..."),
+                };
+                tray.set_update_text(&txt);
             }
         });
         std::thread::spawn(move || {
@@ -899,14 +939,22 @@ fn handle_update_menu_click(state: &Rc<RefCell<IslandState>>) {
                     let _ = slint::quit_event_loop();
                 }
                 Err(_) => {
-                    if let Some(state_rc) =
+                    let cur_lang = if let Some(state_rc) =
                         UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
                     {
-                        state_rc.borrow_mut().update_busy = false;
-                    }
+                        let mut s = state_rc.borrow_mut();
+                        s.update_busy = false;
+                        s.cfg.lang
+                    } else {
+                        Language::En
+                    };
                     UI_HANDLES.with(|cell| {
                         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                            tray.set_update_text(&format!("Повторить обновление ({ver})"));
+                            let txt = match cur_lang {
+                                Language::En => format!("Retry update ({ver})"),
+                                Language::Ru => format!("Повторить обновление ({ver})"),
+                            };
+                            tray.set_update_text(&txt);
                         }
                     });
                 }
@@ -1375,10 +1423,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_locked = loaded_cfg.locked;
     let initial_edge = loaded_cfg.dock_edge;
     let initial_style = loaded_cfg.style;
+    let initial_lang = loaded_cfg.lang;
     ui.set_position_locked(initial_locked);
     ui.set_dock_edge_idx(initial_edge.to_index());
     ui.set_is_vertical_pill(initial_edge.is_vertical());
     ui.set_island_style_idx(initial_style.to_index());
+    ui.set_lang_idx(initial_lang.to_index());
     ui.set_monitor_count(monitors.len() as i32);
     ui.set_active_monitor_idx(active_monitor.index as i32);
     ui.set_mixer_open(loaded_cfg.mixer_open);
@@ -1398,6 +1448,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_locked,
         initial_edge,
         initial_style,
+        initial_lang,
         &monitors,
         &active_mon_dev,
         move |action| {
@@ -1419,6 +1470,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
                         {
                             set_island_style(&st, &ui_cb, style);
+                        }
+                    });
+                }
+                TrayAction::SetLanguage(lang) => {
+                    let ui_cb = ui_tray.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            set_language(&st, &ui_cb, lang);
                         }
                     });
                 }

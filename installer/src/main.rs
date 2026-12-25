@@ -101,11 +101,14 @@ enum HoverTarget {
     Install,
     Cancel,
     Chk(usize),
+    LangEn,
+    LangRu,
 }
 
 #[derive(Clone)]
 struct UiState {
     chk: [bool; 4], // start_menu, desktop, autostart, launch_after
+    lang_ru: bool,  // false = English (default), true = Russian
     hover: HoverTarget,
     finished: bool,
     installed_path: String,
@@ -123,6 +126,12 @@ struct UiState {
 
 static mut UI: Option<UiState> = None;
 
+fn rect_lang_en() -> RECT {
+    RECT { left: 454, top: 24, right: 486, bottom: 46 }
+}
+fn rect_lang_ru() -> RECT {
+    RECT { left: 488, top: 24, right: 520, bottom: 46 }
+}
 fn rect_browse() -> RECT {
     RECT { left: 416, top: 150, right: 504, bottom: 182 }
 }
@@ -141,7 +150,14 @@ fn pt_in(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
-const CHK_LABELS: [&str; 4] = [
+const CHK_LABELS_EN: [&str; 4] = [
+    "Create Start Menu shortcut",
+    "Create Desktop shortcut",
+    "Start with Windows",
+    "Launch immediately (shows edge indicator bar)",
+];
+
+const CHK_LABELS_RU: [&str; 4] = [
     "Создать ярлык в меню «Пуск»",
     "Создать ярлык на рабочем столе",
     "Запускать вместе с Windows",
@@ -154,6 +170,7 @@ struct InstallOptions {
     start_menu: bool,
     desktop: bool,
     autostart: Option<bool>,
+    lang: Option<&'static str>,
     launch_after: bool,
 }
 
@@ -299,6 +316,30 @@ fn register_uninstaller(install_dir: &Path, exe_path: &Path, uninstall_exe: &Pat
     }
 }
 
+fn save_language_pref(lang: &str) {
+    let Some(cfg_dir) = config_dir_path() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&cfg_dir);
+    let cfg_path = cfg_dir.join("config.ini");
+    let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut found = false;
+    let mut out = String::new();
+    for line in existing.lines() {
+        if line.trim_start().starts_with("lang=") {
+            out.push_str(&format!("lang={lang}\n"));
+            found = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !found {
+        out.push_str(&format!("lang={lang}\n"));
+    }
+    let _ = fs::write(cfg_path, out);
+}
+
 fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
     stop_running_app();
     fs::create_dir_all(&opts.dir).map_err(|e| format!("Не удалось создать папку: {e}"))?;
@@ -331,6 +372,9 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
 
     if let Some(enable) = opts.autostart {
         set_autostart(enable, &target_exe);
+    }
+    if let Some(lang) = opts.lang {
+        save_language_pref(lang);
     }
     register_uninstaller(
         &opts.dir,
@@ -622,9 +666,50 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
         hdc,
         st.f_sub,
         COL_TEXT_MUTED,
-        "Нативный Dynamic Island для Windows 10/11 · без WebView",
+        if st.lang_ru {
+            "Нативный Dynamic Island для Windows 10/11 · без WebView"
+        } else {
+            "Native Dynamic Island for Windows 10/11 · no WebView"
+        },
         RECT { left: 102, top: 54, right: 520, bottom: 78 },
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    // Переключатель языка EN | RU в правом верхнем углу баннера
+    fill_round_rect(
+        hdc,
+        RECT { left: 452, top: 22, right: 522, bottom: 48 },
+        8,
+        rgb(0x11, 0x14, 0x1F),
+        Some(COL_CARD_BORDER),
+    );
+    let r_en = rect_lang_en();
+    let r_ru = rect_lang_ru();
+    if !st.lang_ru {
+        fill_round_rect(hdc, r_en, 6, rgb(0x21, 0x3A, 0x30), Some(rgb(0x3B, 0x7A, 0x5C)));
+    } else if st.hover == HoverTarget::LangEn {
+        fill_round_rect(hdc, r_en, 6, COL_ROW_HOVER, None);
+    }
+    if st.lang_ru {
+        fill_round_rect(hdc, r_ru, 6, rgb(0x21, 0x3A, 0x30), Some(rgb(0x3B, 0x7A, 0x5C)));
+    } else if st.hover == HoverTarget::LangRu {
+        fill_round_rect(hdc, r_ru, 6, COL_ROW_HOVER, None);
+    }
+    draw_text_line(
+        hdc,
+        st.f_badge,
+        if !st.lang_ru { COL_ACCENT } else { COL_TEXT_MUTED },
+        "EN",
+        r_en,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text_line(
+        hdc,
+        st.f_badge,
+        if st.lang_ru { COL_ACCENT } else { COL_TEXT_MUTED },
+        "RU",
+        r_ru,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
     if st.finished {
@@ -655,7 +740,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_title,
             COL_TEXT,
-            "Установка завершена",
+            if st.lang_ru { "Установка завершена" } else { "Installation Complete" },
             RECT { left: 40, top: 226, right: 504, bottom: 258 },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -680,7 +765,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_btn,
             COL_ACCENT_TEXT,
-            "Готово",
+            if st.lang_ru { "Готово" } else { "Done" },
             r_done,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -697,7 +782,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_label,
             COL_TEXT_MUTED,
-            "ПАПКА УСТАНОВКИ",
+            if st.lang_ru { "ПАПКА УСТАНОВКИ" } else { "INSTALL LOCATION" },
             RECT { left: 40, top: 128, right: 320, bottom: 146 },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
@@ -711,7 +796,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             Some(COL_INPUT_BORDER),
         );
 
-        // Кнопка "Обзор..."
+        // Кнопка "Browse..." / "Обзор..."
         let rb = rect_browse();
         fill_round_rect(
             hdc,
@@ -724,7 +809,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_body,
             COL_TEXT,
-            "Обзор...",
+            if st.lang_ru { "Обзор..." } else { "Browse..." },
             rb,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -741,12 +826,13 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_label,
             COL_TEXT_MUTED,
-            "ПАРАМЕТРЫ",
+            if st.lang_ru { "ПАРАМЕТРЫ" } else { "OPTIONS" },
             RECT { left: 40, top: 217, right: 320, bottom: 234 },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        for (i, label) in CHK_LABELS.iter().enumerate() {
+        let labels = if st.lang_ru { &CHK_LABELS_RU } else { &CHK_LABELS_EN };
+        for (i, label) in labels.iter().enumerate() {
             let rr = rect_chk(i);
             if st.hover == HoverTarget::Chk(i) {
                 fill_round_rect(hdc, rr, 6, COL_ROW_HOVER, None);
@@ -794,7 +880,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_small,
             COL_TEXT_DIM,
-            "~7.9 МБ · 64-bit · MIT License",
+            if st.lang_ru { "~8.0 МБ · 64-bit · MIT License" } else { "~8.0 MB · 64-bit · MIT License" },
             RECT { left: 26, top: 368, right: 260, bottom: 404 },
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
@@ -811,7 +897,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_body,
             COL_TEXT,
-            "Отмена",
+            if st.lang_ru { "Отмена" } else { "Cancel" },
             rc_cancel,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -828,7 +914,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_btn,
             COL_ACCENT_TEXT,
-            "Установить",
+            if st.lang_ru { "Установить" } else { "Install" },
             rc_inst,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -842,6 +928,12 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
 }
 
 fn hit_test(x: i32, y: i32, finished: bool) -> HoverTarget {
+    if pt_in(&rect_lang_en(), x, y) {
+        return HoverTarget::LangEn;
+    }
+    if pt_in(&rect_lang_ru(), x, y) {
+        return HoverTarget::LangRu;
+    }
     if finished {
         return if pt_in(&rect_install(), x, y) {
             HoverTarget::Install
@@ -907,6 +999,7 @@ unsafe extern "system" fn wnd_proc(
 
             UI = Some(UiState {
                 chk: [true, true, false, true],
+                lang_ru: false, // English by default
                 hover: HoverTarget::None,
                 finished: false,
                 installed_path: String::new(),
@@ -950,9 +1043,22 @@ unsafe extern "system" fn wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let action = if let Some(ref mut st) = UI {
                 let hit = hit_test(x, y, st.finished);
-                if let HoverTarget::Chk(idx) = hit {
-                    st.chk[idx] = !st.chk[idx];
-                    let _ = InvalidateRect(hwnd, None, false);
+                match hit {
+                    HoverTarget::Chk(idx) => {
+                        st.chk[idx] = !st.chk[idx];
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    HoverTarget::LangEn => {
+                        st.lang_ru = false;
+                        let _ = SetWindowTextW(hwnd, w!("WinIsland Setup"));
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    HoverTarget::LangRu => {
+                        st.lang_ru = true;
+                        let _ = SetWindowTextW(hwnd, w!("Установка WinIsland"));
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    _ => {}
                 }
                 hit
             } else {
@@ -988,6 +1094,7 @@ unsafe extern "system" fn wnd_proc(
                                     start_menu: st.chk[0],
                                     desktop: st.chk[1],
                                     autostart: Some(st.chk[2]),
+                                    lang: Some(if st.lang_ru { "ru" } else { "en" }),
                                     launch_after: st.chk[3],
                                 }),
                             )
@@ -1058,6 +1165,7 @@ fn main() {
             start_menu: true,
             desktop: true,
             autostart: None, // при тихом обновлении не перезаписываем настройку автозапуска
+            lang: None,
             launch_after,
         };
         let _ = perform_install(&opts);
@@ -1090,7 +1198,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("Установка WinIsland"),
+            w!("WinIsland Setup"),
             style,
             if x > 0 { x } else { CW_USEDEFAULT },
             if y > 0 { y } else { CW_USEDEFAULT },

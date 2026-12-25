@@ -58,6 +58,42 @@ impl DockEdge {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    En,
+    Ru,
+}
+
+impl Language {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Language::En => "en",
+            Language::Ru => "ru",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ru" | "1" | "russian" => Language::Ru,
+            _ => Language::En,
+        }
+    }
+
+    pub fn to_index(self) -> i32 {
+        match self {
+            Language::En => 0,
+            Language::Ru => 1,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => Language::Ru,
+            _ => Language::En,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandStyle {
     /// Полностью матовый (полупрозрачный тёмный фон + размытие Acrylic всегда).
     Matte,
@@ -101,6 +137,8 @@ pub struct AppConfig {
     pub dock_edge: DockEdge,
     /// Стиль островка: матовый или прозрачный.
     pub style: IslandStyle,
+    /// Язык интерфейса: английский или русский.
+    pub lang: Language,
     /// Выбранный монитор (имя устройства Win32, например `\\.\DISPLAY2`). `None` = основной.
     pub monitor_device: Option<String>,
     /// Логическая позиция левого края (относительно `mon.left`). `None` = по умолчанию для края.
@@ -124,6 +162,7 @@ impl Default for AppConfig {
         Self {
             dock_edge: DockEdge::Top,
             style: IslandStyle::Matte,
+            lang: Language::En,
             monitor_device: None,
             custom_x: None,
             custom_y: None,
@@ -162,6 +201,9 @@ impl AppConfig {
                 }
                 "style" => {
                     cfg.style = IslandStyle::from_str(val);
+                }
+                "lang" => {
+                    cfg.lang = Language::from_str(val);
                 }
                 "monitor" => {
                     if !val.is_empty() {
@@ -218,6 +260,7 @@ impl AppConfig {
         let mut out = String::new();
         out.push_str(&format!("dock_edge={}\n", self.dock_edge.as_str()));
         out.push_str(&format!("style={}\n", self.style.as_str()));
+        out.push_str(&format!("lang={}\n", self.lang.as_str()));
         if let Some(ref mon) = self.monitor_device {
             out.push_str(&format!("monitor={mon}\n"));
         }
@@ -265,8 +308,10 @@ impl AppConfig {
 
     pub fn reset(&mut self) {
         let pinned = std::mem::take(&mut self.pinned_apps);
+        let lang = self.lang;
         *self = Self::default();
         self.pinned_apps = pinned;
+        self.lang = lang;
         self.save();
     }
 }

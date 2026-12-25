@@ -1,13 +1,14 @@
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::{DockEdge, IslandStyle};
+use crate::config::{DockEdge, IslandStyle, Language};
 use crate::window::MonitorBounds;
 
 pub enum TrayAction {
     ToggleVisibility,
     SetDockEdge(DockEdge),
     SetStyle(IslandStyle),
+    SetLanguage(Language),
     SetMonitor(String),
     ToggleLock,
     ResetLayout,
@@ -18,16 +19,25 @@ pub enum TrayAction {
 
 pub struct TrayHandles {
     pub icon: TrayIcon,
-    pub autostart_item: CheckMenuItem,
-    pub update_item: MenuItem,
-    pub lock_item: CheckMenuItem,
+    pub toggle_item: MenuItem,
+    pub style_menu: Submenu,
+    pub style_matte: CheckMenuItem,
+    pub style_transparent: CheckMenuItem,
+    pub dock_menu: Submenu,
     pub dock_top: CheckMenuItem,
     pub dock_bottom: CheckMenuItem,
     pub dock_left: CheckMenuItem,
     pub dock_right: CheckMenuItem,
-    pub style_matte: CheckMenuItem,
-    pub style_transparent: CheckMenuItem,
+    pub monitor_menu: Option<Submenu>,
     pub monitor_items: Vec<(String, CheckMenuItem)>,
+    pub lock_item: CheckMenuItem,
+    pub reset_item: MenuItem,
+    pub lang_menu: Submenu,
+    pub lang_en: CheckMenuItem,
+    pub lang_ru: CheckMenuItem,
+    pub autostart_item: CheckMenuItem,
+    pub update_item: MenuItem,
+    pub quit_item: MenuItem,
 }
 
 impl TrayHandles {
@@ -44,21 +54,83 @@ impl TrayHandles {
             .set_checked(style == IslandStyle::Transparent);
     }
 
+    pub fn set_language_checked(&self, lang: Language) {
+        self.lang_en.set_checked(lang == Language::En);
+        self.lang_ru.set_checked(lang == Language::Ru);
+    }
+
+    pub fn apply_language(&self, lang: Language, available_update_ver: Option<&str>) {
+        self.set_language_checked(lang);
+        match lang {
+            Language::En => {
+                self.toggle_item.set_text("Show / Hide (Alt+Shift+I)");
+                self.style_menu.set_text("Island Style");
+                self.style_matte.set_text("Matte (Acrylic)");
+                self.style_transparent.set_text("Fully Transparent");
+                self.dock_menu.set_text("Dock Edge");
+                self.dock_top.set_text("Top");
+                self.dock_bottom.set_text("Bottom");
+                self.dock_left.set_text("Left");
+                self.dock_right.set_text("Right");
+                if let Some(ref m) = self.monitor_menu {
+                    m.set_text("Display (Extended)");
+                }
+                self.lock_item.set_text("Lock Position & Size");
+                self.reset_item.set_text("Reset Position & Size");
+                self.lang_menu.set_text("Language / Язык");
+                self.autostart_item.set_text("Start with Windows");
+                match available_update_ver {
+                    Some(v) => self.update_item.set_text(format!("Update to {v} ●")),
+                    None => self.update_item.set_text("Check for Updates"),
+                }
+                self.quit_item.set_text("Quit");
+            }
+            Language::Ru => {
+                self.toggle_item.set_text("Показать / Скрыть (Alt+Shift+I)");
+                self.style_menu.set_text("Стиль островка");
+                self.style_matte.set_text("Матовый (Acrylic)");
+                self.style_transparent.set_text("Полностью прозрачный");
+                self.dock_menu.set_text("Закрепить у края");
+                self.dock_top.set_text("Сверху");
+                self.dock_bottom.set_text("Снизу");
+                self.dock_left.set_text("Слева");
+                self.dock_right.set_text("Справа");
+                if let Some(ref m) = self.monitor_menu {
+                    m.set_text("Монитор (расширенный)");
+                }
+                self.lock_item.set_text("Закрепить позицию и размер");
+                self.reset_item.set_text("Сбросить позицию и размер");
+                self.lang_menu.set_text("Язык / Language");
+                self.autostart_item.set_text("Автозапуск");
+                match available_update_ver {
+                    Some(v) => self.update_item.set_text(format!("Обновить до {v} ●")),
+                    None => self.update_item.set_text("Проверить обновления"),
+                }
+                self.quit_item.set_text("Выход");
+            }
+        }
+    }
+
     pub fn set_monitor_checked(&self, device_name: &str) {
         for (dev, item) in &self.monitor_items {
             item.set_checked(dev.eq_ignore_ascii_case(device_name));
         }
     }
 
-    pub fn set_update_available(&self, version: &str) {
-        self.update_item
-            .set_text(format!("Обновить до {version} ●"));
+    pub fn set_update_available(&self, version: &str, lang: Language) {
+        let label = match lang {
+            Language::En => format!("Update to {version} ●"),
+            Language::Ru => format!("Обновить до {version} ●"),
+        };
+        let tooltip = match lang {
+            Language::En => format!("WinIsland — update {version} available"),
+            Language::Ru => format!("WinIsland — доступно обновление {version}"),
+        };
+        self.update_item.set_text(label);
         if let Ok(badge_icon) = build_pill_icon(true) {
             let _ = self.icon.set_icon(Some(badge_icon));
         }
-        let _ = self
-            .icon
-            .set_tooltip(Some(format!("WinIsland — доступно обновление {version}")));
+        let _ = self.icon.set_tooltip(Some(tooltip));
     }
 
     pub fn set_update_text(&self, text: &str) {
@@ -66,12 +138,13 @@ impl TrayHandles {
     }
 }
 
-/// Создаёт иконку в системном трее с подменю выбора края экрана, стиля, монитора и пунктов управления.
+/// Creates the system tray icon with submenus for style, dock edge, monitor, language, and updates.
 pub fn init_tray<F>(
     autostart_enabled: bool,
     position_locked: bool,
     dock_edge: DockEdge,
     style: IslandStyle,
+    lang: Language,
     monitors: &[MonitorBounds],
     active_monitor_device: &str,
     on_action: F,
@@ -80,13 +153,23 @@ where
     F: Fn(TrayAction) + Send + Sync + 'static,
 {
     let menu = Menu::new();
+    let en = lang == Language::En;
 
-    let toggle_item = MenuItem::new("Показать / Скрыть (Alt+Shift+I)", true, None);
+    let toggle_item = MenuItem::new(
+        if en { "Show / Hide (Alt+Shift+I)" } else { "Показать / Скрыть (Alt+Shift+I)" },
+        true,
+        None,
+    );
 
-    let style_menu = Submenu::new("Стиль островка", true);
-    let style_matte = CheckMenuItem::new("Матовый (Acrylic)", true, style == IslandStyle::Matte, None);
+    let style_menu = Submenu::new(if en { "Island Style" } else { "Стиль островка" }, true);
+    let style_matte = CheckMenuItem::new(
+        if en { "Matte (Acrylic)" } else { "Матовый (Acrylic)" },
+        true,
+        style == IslandStyle::Matte,
+        None,
+    );
     let style_transparent = CheckMenuItem::new(
-        "Полностью прозрачный",
+        if en { "Fully Transparent" } else { "Полностью прозрачный" },
         true,
         style == IslandStyle::Transparent,
         None,
@@ -96,11 +179,11 @@ where
         .append(&style_transparent)
         .map_err(|e| e.to_string())?;
 
-    let dock_menu = Submenu::new("Закрепить у края", true);
-    let dock_top = CheckMenuItem::new("Сверху", true, dock_edge == DockEdge::Top, None);
-    let dock_bottom = CheckMenuItem::new("Снизу", true, dock_edge == DockEdge::Bottom, None);
-    let dock_left = CheckMenuItem::new("Слева", true, dock_edge == DockEdge::Left, None);
-    let dock_right = CheckMenuItem::new("Справа", true, dock_edge == DockEdge::Right, None);
+    let dock_menu = Submenu::new(if en { "Dock Edge" } else { "Закрепить у края" }, true);
+    let dock_top = CheckMenuItem::new(if en { "Top" } else { "Сверху" }, true, dock_edge == DockEdge::Top, None);
+    let dock_bottom = CheckMenuItem::new(if en { "Bottom" } else { "Снизу" }, true, dock_edge == DockEdge::Bottom, None);
+    let dock_left = CheckMenuItem::new(if en { "Left" } else { "Слева" }, true, dock_edge == DockEdge::Left, None);
+    let dock_right = CheckMenuItem::new(if en { "Right" } else { "Справа" }, true, dock_edge == DockEdge::Right, None);
     dock_menu.append(&dock_top).map_err(|e| e.to_string())?;
     dock_menu.append(&dock_bottom).map_err(|e| e.to_string())?;
     dock_menu.append(&dock_left).map_err(|e| e.to_string())?;
@@ -109,7 +192,10 @@ where
     let mut monitor_items: Vec<(String, CheckMenuItem)> = Vec::new();
     let mut monitor_ids: Vec<(tray_icon::menu::MenuId, String)> = Vec::new();
     let monitor_menu = if monitors.len() > 1 {
-        let sub = Submenu::new("Монитор (расширенный)", true);
+        let sub = Submenu::new(
+            if en { "Display (Extended)" } else { "Монитор (расширенный)" },
+            true,
+        );
         for m in monitors {
             let checked = m.device_name.eq_ignore_ascii_case(active_monitor_device);
             let item = CheckMenuItem::new(&m.label, true, checked, None);
@@ -122,13 +208,38 @@ where
         None
     };
 
-    let lock_item = CheckMenuItem::new("Закрепить позицию и размер", true, position_locked, None);
-    let reset_item = MenuItem::new("Сбросить позицию и размер", true, None);
+    let lock_item = CheckMenuItem::new(
+        if en { "Lock Position & Size" } else { "Закрепить позицию и размер" },
+        true,
+        position_locked,
+        None,
+    );
+    let reset_item = MenuItem::new(
+        if en { "Reset Position & Size" } else { "Сбросить позицию и размер" },
+        true,
+        None,
+    );
+
+    let lang_menu = Submenu::new(if en { "Language / Язык" } else { "Язык / Language" }, true);
+    let lang_en = CheckMenuItem::new("English", true, lang == Language::En, None);
+    let lang_ru = CheckMenuItem::new("Русский", true, lang == Language::Ru, None);
+    lang_menu.append(&lang_en).map_err(|e| e.to_string())?;
+    lang_menu.append(&lang_ru).map_err(|e| e.to_string())?;
+
     let separator_top = PredefinedMenuItem::separator();
-    let autostart_item = CheckMenuItem::new("Автозапуск", true, autostart_enabled, None);
-    let update_item = MenuItem::new("Проверить обновления", true, None);
+    let autostart_item = CheckMenuItem::new(
+        if en { "Start with Windows" } else { "Автозапуск" },
+        true,
+        autostart_enabled,
+        None,
+    );
+    let update_item = MenuItem::new(
+        if en { "Check for Updates" } else { "Проверить обновления" },
+        true,
+        None,
+    );
     let separator = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::new("Выход", true, None);
+    let quit_item = MenuItem::new(if en { "Quit" } else { "Выход" }, true, None);
 
     menu.append(&toggle_item).map_err(|e| e.to_string())?;
     menu.append(&style_menu).map_err(|e| e.to_string())?;
@@ -138,6 +249,7 @@ where
     }
     menu.append(&lock_item).map_err(|e| e.to_string())?;
     menu.append(&reset_item).map_err(|e| e.to_string())?;
+    menu.append(&lang_menu).map_err(|e| e.to_string())?;
     menu.append(&separator_top).map_err(|e| e.to_string())?;
     menu.append(&autostart_item).map_err(|e| e.to_string())?;
     menu.append(&update_item).map_err(|e| e.to_string())?;
@@ -153,6 +265,8 @@ where
     let right_id = dock_right.id().clone();
     let lock_id = lock_item.id().clone();
     let reset_id = reset_item.id().clone();
+    let lang_en_id = lang_en.id().clone();
+    let lang_ru_id = lang_ru.id().clone();
     let autostart_id = autostart_item.id().clone();
     let update_id = update_item.id().clone();
     let quit_id = quit_item.id().clone();
@@ -164,6 +278,10 @@ where
             on_action(TrayAction::ToggleAutostart);
         } else if event.id == update_id {
             on_action(TrayAction::CheckOrInstallUpdate);
+        } else if event.id == lang_en_id {
+            on_action(TrayAction::SetLanguage(Language::En));
+        } else if event.id == lang_ru_id {
+            on_action(TrayAction::SetLanguage(Language::Ru));
         } else if event.id == toggle_id {
             on_action(TrayAction::ToggleVisibility);
         } else if event.id == matte_id {
@@ -198,21 +316,29 @@ where
 
     Ok(TrayHandles {
         icon: tray,
-        autostart_item,
-        update_item,
-        lock_item,
+        toggle_item,
+        style_menu,
+        style_matte,
+        style_transparent,
+        dock_menu,
         dock_top,
         dock_bottom,
         dock_left,
         dock_right,
-        style_matte,
-        style_transparent,
+        monitor_menu,
         monitor_items,
+        lock_item,
+        reset_item,
+        lang_menu,
+        lang_en,
+        lang_ru,
+        autostart_item,
+        update_item,
+        quit_item,
     })
 }
 
-/// Процедурно генерирует аккуратную 32×32 RGBA-иконку «островка» без внешних файлов.
-/// При `has_update == true` добавляет маленькую оранжевую точку в правом верхнем углу.
+/// Generates a crisp 32x32 RGBA pill icon. When `has_update == true`, draws a small orange dot badge.
 fn build_pill_icon(has_update: bool) -> Result<Icon, String> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
@@ -250,15 +376,14 @@ fn build_pill_icon(has_update: bool) -> Result<Icon, String> {
                 rgba[idx + 3] = (edge_alpha * 255.0).round() as u8;
             }
 
-            // Маленькая оранжевая точка-бейдж о доступном обновлении в правом верхнем углу
             if has_update {
                 let badge_dist = (fx - 25.5).hypot(fy - 6.5);
                 if badge_dist <= 5.5 {
                     let (r, g, b, a) = if badge_dist <= 4.1 {
-                        (255, 149, 0, 255u8) // яркий оранжевый
+                        (255, 149, 0, 255u8)
                     } else {
                         let outline_a = ((5.5 - badge_dist) / 1.4).clamp(0.0, 1.0);
-                        (18, 18, 24, (outline_a * 255.0).round() as u8) // тёмный контур для контраста
+                        (18, 18, 24, (outline_a * 255.0).round() as u8)
                     };
                     let sa = a as f32 / 255.0;
                     let da = rgba[idx + 3] as f32 / 255.0;

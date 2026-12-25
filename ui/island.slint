@@ -359,6 +359,7 @@ export component IslandWindow inherits Window {
     in property <bool> is-vertical-pill: false;
     in property <int> dock-edge-idx: 0;
     in property <int> island-style-idx: 0;
+    in property <int> lang-idx: 0; // 0 = English, 1 = Русский
     in property <int> monitor-count: 1;
     in property <int> active-monitor-idx: 0;
 
@@ -641,7 +642,9 @@ export component IslandWindow inherits Window {
                         spacing: 3px;
 
                         Text {
-                            text: root.has-media ? root.track-title : "Ничего не воспроизводится";
+                            text: root.has-media
+                                ? root.track-title
+                                : (root.lang-idx == 0 ? "Nothing playing" : "Ничего не воспроизводится");
                             font-size: 13.5px;
                             font-weight: 600;
                             color: #f5f5fa;
@@ -650,8 +653,10 @@ export component IslandWindow inherits Window {
 
                         Text {
                             text: root.has-media
-                                ? (root.track-artist != "" ? root.track-artist : "Активная медиасессия")
-                                : "Запустите плеер или вкладку";
+                                ? (root.track-artist != ""
+                                    ? root.track-artist
+                                    : (root.lang-idx == 0 ? "Active media session" : "Активная медиасессия"))
+                                : (root.lang-idx == 0 ? "Play music or open a video tab" : "Запустите плеер или вкладку");
                             font-size: 11.5px;
                             color: rgba(255, 255, 255, 0.58);
                             overflow: elide;
@@ -768,7 +773,7 @@ export component IslandWindow inherits Window {
                             }
 
                             if dev.is-default: Text {
-                                text: "основн.";
+                                text: root.lang-idx == 0 ? "default" : "основн.";
                                 font-size: 9.5px;
                                 color: rgba(255, 255, 255, 0.42);
                                 vertical-alignment: center;
@@ -899,7 +904,7 @@ export component IslandWindow inherits Window {
                                     : (st0-touch.has-hover ? rgba(255, 255, 255, 0.08) : transparent);
 
                                 Text {
-                                    text: "Матовый";
+                                    text: root.lang-idx == 0 ? "Matte" : "Матовый";
                                     font-size: 10px;
                                     font-weight: root.island-style-idx == 0 ? 600 : 400;
                                     color: root.island-style-idx == 0 ? #6ce5a5 : rgba(255, 255, 255, 0.62);
@@ -921,7 +926,7 @@ export component IslandWindow inherits Window {
                                     : (st1-touch.has-hover ? rgba(255, 255, 255, 0.08) : transparent);
 
                                 Text {
-                                    text: "Прозрачный";
+                                    text: root.lang-idx == 0 ? "Clear" : "Прозрачный";
                                     font-size: 10px;
                                     font-weight: root.island-style-idx == 1 ? 600 : 400;
                                     color: root.island-style-idx == 1 ? #79b8ff : rgba(255, 255, 255, 0.62);
@@ -953,7 +958,7 @@ export component IslandWindow inherits Window {
                         border-color: rgba(255, 255, 255, 0.06);
 
                         Text {
-                            text: "Экран " + (root.active-monitor-idx + 1) + "/" + root.monitor-count;
+                            text: (root.lang-idx == 0 ? "Display " : "Экран ") + (root.active-monitor-idx + 1) + "/" + root.monitor-count;
                             font-size: 10px;
                             font-weight: 500;
                             color: rgba(255, 255, 255, 0.80);
@@ -992,7 +997,7 @@ export component IslandWindow inherits Window {
 
                             Text {
                                 horizontal-stretch: 1;
-                                text: "МИКШЕР (" + root.audio-apps.length + ")";
+                                text: (root.lang-idx == 0 ? "MIXER (" : "МИКШЕР (") + root.audio-apps.length + ")";
                                 font-size: 10px;
                                 font-weight: 600;
                                 color: rgba(255, 255, 255, 0.52);
@@ -1062,7 +1067,7 @@ export component IslandWindow inherits Window {
                         background: rgba(255, 255, 255, 0.03);
 
                         Text {
-                            text: "Нет активных источников звука";
+                            text: root.lang-idx == 0 ? "No active audio sources" : "Нет активных источников звука";
                             font-size: 11px;
                             color: rgba(255, 255, 255, 0.40);
                             horizontal-alignment: center;
