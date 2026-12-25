@@ -153,7 +153,7 @@ struct InstallOptions {
     dir: PathBuf,
     start_menu: bool,
     desktop: bool,
-    autostart: bool,
+    autostart: Option<bool>,
     launch_after: bool,
 }
 
@@ -329,7 +329,9 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
         }
     }
 
-    set_autostart(opts.autostart, &target_exe);
+    if let Some(enable) = opts.autostart {
+        set_autostart(enable, &target_exe);
+    }
     register_uninstaller(
         &opts.dir,
         &target_exe,
@@ -985,7 +987,7 @@ unsafe extern "system" fn wnd_proc(
                                     dir,
                                     start_menu: st.chk[0],
                                     desktop: st.chk[1],
-                                    autostart: st.chk[2],
+                                    autostart: Some(st.chk[2]),
                                     launch_after: st.chk[3],
                                 }),
                             )
@@ -1050,12 +1052,13 @@ fn main() {
                 dir = PathBuf::from(rest.trim_matches('"'));
             }
         }
+        let launch_after = args.iter().any(|a| a.eq_ignore_ascii_case("--launch"));
         let opts = InstallOptions {
             dir,
             start_menu: true,
             desktop: true,
-            autostart: false,
-            launch_after: false,
+            autostart: None, // при тихом обновлении не перезаписываем настройку автозапуска
+            launch_after,
         };
         let _ = perform_install(&opts);
         return;

@@ -5,6 +5,7 @@ mod config;
 mod media;
 mod mixer;
 mod tray;
+mod updater;
 mod window;
 
 use std::cell::RefCell;
@@ -25,6 +26,7 @@ use slint::{
     ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak,
 };
 use tray::{TrayAction, TrayHandles};
+use updater::UpdateInfo;
 use window::{BackdropKind, MonitorBounds};
 use windows::Win32::Foundation::HWND;
 
@@ -164,6 +166,9 @@ struct IslandState {
     drag: Option<DragSession>,
     resize: Option<ResizeSession>,
 
+    available_update: Option<UpdateInfo>,
+    update_busy: bool,
+
     progress: SpringValue,
     width: SpringValue,
     height: SpringValue,
@@ -178,6 +183,9 @@ struct IslandState {
     mixer_poll_timer: Timer,
     edge_sensor_timer: Timer,
     indicator_timer: Timer,
+    update_init_timer: Timer,
+    update_poll_timer: Timer,
+    update_reset_timer: Timer,
 }
 
 impl IslandState {
@@ -215,6 +223,9 @@ impl IslandState {
             drag: None,
             resize: None,
 
+            available_update: None,
+            update_busy: false,
+
             progress: SpringValue::new(0.0),
             width: SpringValue::new(cw),
             height: SpringValue::new(ch),
@@ -229,6 +240,9 @@ impl IslandState {
             mixer_poll_timer: Timer::default(),
             edge_sensor_timer: Timer::default(),
             indicator_timer: Timer::default(),
+            update_init_timer: Timer::default(),
+            update_poll_timer: Timer::default(),
+            update_reset_timer: Timer::default(),
         }
     }
 
@@ -783,6 +797,123 @@ fn toggle_manual_visibility(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Isl
             state.borrow_mut().pinned = false;
             set_expanded(state, ui_weak, false);
         }
+    }
+}
+
+fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
+    {
+        let mut st = state.borrow_mut();
+        if st.update_busy {
+            return;
+        }
+        st.update_busy = true;
+    }
+
+    if manual {
+        UI_HANDLES.with(|cell| {
+            if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                tray.set_update_text("Проверка обновлений...");
+            }
+        });
+    }
+
+    std::thread::spawn(move || {
+        let result = updater::check_latest_release();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(state_rc) =
+                UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+            else {
+                return;
+            };
+            state_rc.borrow_mut().update_busy = false;
+            match result {
+                Ok(Some(info)) => {
+                    let ver = info.version.clone();
+                    state_rc.borrow_mut().available_update = Some(info);
+                    UI_HANDLES.with(|cell| {
+                        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                            tray.set_update_available(&ver);
+                        }
+                    });
+                }
+                Ok(None) if manual => {
+                    UI_HANDLES.with(|cell| {
+                        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                            tray.set_update_text("Установлена последняя версия");
+                        }
+                    });
+                    state_rc.borrow().update_reset_timer.start(
+                        TimerMode::SingleShot,
+                        Duration::from_secs(4),
+                        || {
+                            UI_HANDLES.with(|cell| {
+                                if let Some(h) = cell.borrow().as_ref() {
+                                    if h.state.borrow().available_update.is_none() {
+                                        if let Some(tray) = h.tray.as_ref() {
+                                            tray.set_update_text("Проверить обновления");
+                                        }
+                                    }
+                                }
+                            });
+                        },
+                    );
+                }
+                Err(_) if manual => {
+                    UI_HANDLES.with(|cell| {
+                        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                            tray.set_update_text("Ошибка проверки (нажмите снова)");
+                        }
+                    });
+                }
+                _ => {}
+            }
+        });
+    });
+}
+
+fn handle_update_menu_click(state: &Rc<RefCell<IslandState>>) {
+    let maybe_info = {
+        let mut st = state.borrow_mut();
+        if st.update_busy {
+            return;
+        }
+        if let Some(info) = st.available_update.clone() {
+            st.update_busy = true;
+            Some(info)
+        } else {
+            None
+        }
+    };
+
+    if let Some(info) = maybe_info {
+        let ver = info.version.clone();
+        UI_HANDLES.with(|cell| {
+            if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                tray.set_update_text(&format!("Загрузка {ver}..."));
+            }
+        });
+        std::thread::spawn(move || {
+            let res = updater::download_and_launch_update(&info);
+            let _ = slint::invoke_from_event_loop(move || match res {
+                Ok(()) => {
+                    let _ = slint::quit_event_loop();
+                }
+                Err(_) => {
+                    if let Some(state_rc) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        state_rc.borrow_mut().update_busy = false;
+                    }
+                    UI_HANDLES.with(|cell| {
+                        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                            tray.set_update_text(&format!("Повторить обновление ({ver})"));
+                        }
+                    });
+                }
+            });
+        });
+    } else {
+        trigger_update_check(state, true);
     }
 }
 
@@ -1342,6 +1473,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             tray.autostart_item.set_checked(actual);
                         }
                     });
+                });
+            }
+            TrayAction::CheckOrInstallUpdate => {
+                let _ = slint::invoke_from_event_loop(|| {
+                    if let Some(st) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        handle_update_menu_click(&st);
+                    }
                 });
             }
             TrayAction::Quit => {
@@ -2028,6 +2168,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             EventResult::Propagate
         });
     })?;
+
+    // --- Фоновая проверка обновлений на GitHub (через 4 с после старта и далее каждые 6 часов) ---
+    {
+        let st_init = Rc::clone(&state);
+        state.borrow().update_init_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_secs(4),
+            move || {
+                trigger_update_check(&st_init, false);
+            },
+        );
+        let st_poll = Rc::clone(&state);
+        state.borrow().update_poll_timer.start(
+            TimerMode::Repeated,
+            Duration::from_secs(6 * 60 * 60),
+            move || {
+                trigger_update_check(&st_poll, false);
+            },
+        );
+    }
 
     ui.show()?;
     slint::run_event_loop_until_quit()?;

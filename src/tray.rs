@@ -12,12 +12,14 @@ pub enum TrayAction {
     ToggleLock,
     ResetLayout,
     ToggleAutostart,
+    CheckOrInstallUpdate,
     Quit,
 }
 
 pub struct TrayHandles {
-    pub _icon: TrayIcon,
+    pub icon: TrayIcon,
     pub autostart_item: CheckMenuItem,
+    pub update_item: MenuItem,
     pub lock_item: CheckMenuItem,
     pub dock_top: CheckMenuItem,
     pub dock_bottom: CheckMenuItem,
@@ -46,6 +48,21 @@ impl TrayHandles {
         for (dev, item) in &self.monitor_items {
             item.set_checked(dev.eq_ignore_ascii_case(device_name));
         }
+    }
+
+    pub fn set_update_available(&self, version: &str) {
+        self.update_item
+            .set_text(format!("Обновить до {version} ●"));
+        if let Ok(badge_icon) = build_pill_icon(true) {
+            let _ = self.icon.set_icon(Some(badge_icon));
+        }
+        let _ = self
+            .icon
+            .set_tooltip(Some(format!("WinIsland — доступно обновление {version}")));
+    }
+
+    pub fn set_update_text(&self, text: &str) {
+        self.update_item.set_text(text);
     }
 }
 
@@ -109,6 +126,7 @@ where
     let reset_item = MenuItem::new("Сбросить позицию и размер", true, None);
     let separator_top = PredefinedMenuItem::separator();
     let autostart_item = CheckMenuItem::new("Автозапуск", true, autostart_enabled, None);
+    let update_item = MenuItem::new("Проверить обновления", true, None);
     let separator = PredefinedMenuItem::separator();
     let quit_item = MenuItem::new("Выход", true, None);
 
@@ -122,6 +140,7 @@ where
     menu.append(&reset_item).map_err(|e| e.to_string())?;
     menu.append(&separator_top).map_err(|e| e.to_string())?;
     menu.append(&autostart_item).map_err(|e| e.to_string())?;
+    menu.append(&update_item).map_err(|e| e.to_string())?;
     menu.append(&separator).map_err(|e| e.to_string())?;
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
@@ -135,6 +154,7 @@ where
     let lock_id = lock_item.id().clone();
     let reset_id = reset_item.id().clone();
     let autostart_id = autostart_item.id().clone();
+    let update_id = update_item.id().clone();
     let quit_id = quit_item.id().clone();
 
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -142,6 +162,8 @@ where
             on_action(TrayAction::Quit);
         } else if event.id == autostart_id {
             on_action(TrayAction::ToggleAutostart);
+        } else if event.id == update_id {
+            on_action(TrayAction::CheckOrInstallUpdate);
         } else if event.id == toggle_id {
             on_action(TrayAction::ToggleVisibility);
         } else if event.id == matte_id {
@@ -165,7 +187,7 @@ where
         }
     })));
 
-    let icon = build_pill_icon()?;
+    let icon = build_pill_icon(false)?;
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -175,8 +197,9 @@ where
         .map_err(|e| e.to_string())?;
 
     Ok(TrayHandles {
-        _icon: tray,
+        icon: tray,
         autostart_item,
+        update_item,
         lock_item,
         dock_top,
         dock_bottom,
@@ -189,7 +212,8 @@ where
 }
 
 /// Процедурно генерирует аккуратную 32×32 RGBA-иконку «островка» без внешних файлов.
-fn build_pill_icon() -> Result<Icon, String> {
+/// При `has_update == true` добавляет маленькую оранжевую точку в правом верхнем углу.
+fn build_pill_icon(has_update: bool) -> Result<Icon, String> {
     const SIZE: u32 = 32;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
 
@@ -224,6 +248,33 @@ fn build_pill_icon() -> Result<Icon, String> {
                 rgba[idx + 1] = g;
                 rgba[idx + 2] = b;
                 rgba[idx + 3] = (edge_alpha * 255.0).round() as u8;
+            }
+
+            // Маленькая оранжевая точка-бейдж о доступном обновлении в правом верхнем углу
+            if has_update {
+                let badge_dist = (fx - 25.5).hypot(fy - 6.5);
+                if badge_dist <= 5.5 {
+                    let (r, g, b, a) = if badge_dist <= 4.1 {
+                        (255, 149, 0, 255u8) // яркий оранжевый
+                    } else {
+                        let outline_a = ((5.5 - badge_dist) / 1.4).clamp(0.0, 1.0);
+                        (18, 18, 24, (outline_a * 255.0).round() as u8) // тёмный контур для контраста
+                    };
+                    let sa = a as f32 / 255.0;
+                    let da = rgba[idx + 3] as f32 / 255.0;
+                    let out_a = sa + da * (1.0 - sa);
+                    if out_a > 0.001 {
+                        rgba[idx] = ((r as f32 * sa + rgba[idx] as f32 * da * (1.0 - sa)) / out_a)
+                            .round() as u8;
+                        rgba[idx + 1] =
+                            ((g as f32 * sa + rgba[idx + 1] as f32 * da * (1.0 - sa)) / out_a)
+                                .round() as u8;
+                        rgba[idx + 2] =
+                            ((b as f32 * sa + rgba[idx + 2] as f32 * da * (1.0 - sa)) / out_a)
+                                .round() as u8;
+                        rgba[idx + 3] = (out_a * 255.0).round() as u8;
+                    }
+                }
             }
         }
     }
