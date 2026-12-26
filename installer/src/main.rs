@@ -1145,7 +1145,12 @@ unsafe extern "system" fn wnd_proc(
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let silent = args.iter().any(|a| a.eq_ignore_ascii_case("--silent") || a.eq_ignore_ascii_case("/s"));
-    let uninstall = args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall"));
+    let exe_is_uninstaller = env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|n| n == UNINSTALL_EXE_NAME);
+    let uninstall =
+        exe_is_uninstaller || args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall"));
 
     if uninstall {
         perform_uninstall(silent);
