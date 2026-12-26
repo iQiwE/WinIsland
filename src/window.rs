@@ -16,6 +16,10 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
     SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
@@ -23,7 +27,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
     VK_LBUTTON,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, ITaskbarList, RemoveWindowSubclass, SetWindowSubclass, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, IsIconic, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW,
@@ -120,6 +126,9 @@ where
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+
+        // Принудительно удаляем вкладку с панели задач (fix для Win7-оболочек / StartAllBack / RetroBar).
+        remove_from_taskbar(hwnd);
 
         // 2. Сабклассинг WM_MOUSEACTIVATE -> MA_NOACTIVATE и обработка глобального WM_HOTKEY.
         let _ = SetWindowSubclass(hwnd, Some(no_activate_subclass), NO_ACTIVATE_SUBCLASS_ID, 0);
@@ -535,6 +544,24 @@ unsafe fn enable_legacy_acrylic(hwnd: HWND) {
     let _ = set_attrib(hwnd, &mut data);
 }
 
+/// Принудительно убирает кнопку окна с панели задач (включая сторонние Win7-оболочки
+/// вроде StartAllBack / ExplorerPatcher / RetroBar), вызывая `ITaskbarList::DeleteTab`.
+pub fn remove_from_taskbar(hwnd: HWND) {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr.is_ok();
+        if let Ok(taskbar) =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = taskbar.HrInit();
+            let _ = taskbar.DeleteTab(hwnd);
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+}
+
 /// Полностью скрывает окно на уровне Win32, чтобы оно не перехватывало клики по вкладкам браузера.
 pub fn hide_window(hwnd: HWND) {
     unsafe {
@@ -547,6 +574,7 @@ pub fn show_window_no_activate(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+    remove_from_taskbar(hwnd);
 }
 
 use crate::config::DockEdge;
