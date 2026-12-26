@@ -378,6 +378,14 @@ export component IslandWindow inherits Window {
     in property <string> selected-device-name: "Устройство по умолчанию";
     in property <bool> device-menu-open: false;
     in property <bool> mixer-open: false;
+    in property <bool> show-cover: true;
+    in property <bool> show-title: true;
+    in property <bool> show-equalizer: true;
+    in property <bool> show-media-controls: true;
+    in property <bool> show-device-picker: true;
+    in property <bool> show-master-volume: true;
+    in property <bool> show-mic: true;
+    in property <bool> show-mixer: true;
     in property <[AudioDeviceItem]> audio-devices: [];
     in property <[AudioAppItem]> pinned-apps: [];
     in property <[AudioAppItem]> audio-apps: [];
@@ -475,7 +483,7 @@ export component IslandWindow inherits Window {
                 spacing: 8px;
                 alignment: center;
 
-                Rectangle {
+                if root.show-cover: Rectangle {
                     width: 22px;
                     height: 22px;
                     y: (parent.height - self.height) / 2;
@@ -503,7 +511,7 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                MarqueeTitle {
+                if root.show-title: MarqueeTitle {
                     horizontal-stretch: 1;
                     y: (parent.height - self.height) / 2;
                     text: root.has-media ? root.track-title : "WinIsland";
@@ -511,7 +519,7 @@ export component IslandWindow inherits Window {
                     active: root.is-playing && !root.expanded;
                 }
 
-                MiniEqualizer {
+                if root.show-equalizer: MiniEqualizer {
                     y: (parent.height - self.height) / 2;
                     playing: root.is-playing;
                     opacity: root.chrome-opacity;
@@ -549,7 +557,7 @@ export component IslandWindow inherits Window {
                 spacing: 10px;
                 alignment: center;
 
-                Rectangle {
+                if root.show-cover: Rectangle {
                     x: (parent.width - self.width) / 2;
                     width: 24px;
                     height: 24px;
@@ -576,7 +584,7 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                MiniEqualizer {
+                if root.show-equalizer: MiniEqualizer {
                     x: (parent.width - self.width) / 2;
                     playing: root.is-playing;
                 }
@@ -602,7 +610,7 @@ export component IslandWindow inherits Window {
                     spacing: 12px;
                     height: 54px;
 
-                    Rectangle {
+                    if root.show-cover: Rectangle {
                         width: 52px;
                         height: 52px;
                         y: 1px;
@@ -663,7 +671,7 @@ export component IslandWindow inherits Window {
                         }
                     }
 
-                    HorizontalLayout {
+                    if root.show-media-controls: HorizontalLayout {
                         spacing: 4px;
                         alignment: center;
 
@@ -703,7 +711,7 @@ export component IslandWindow inherits Window {
                 }
 
                 // Выпадающий выбор устройства вывода звука (источника)
-                Rectangle {
+                if root.show-device-picker: Rectangle {
                     height: 24px;
                     border-radius: 6px;
                     background: dev-touch.has-hover
@@ -740,7 +748,7 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                if root.device-menu-open: VerticalLayout {
+                if root.show-device-picker && root.device-menu-open: VerticalLayout {
                     spacing: 2px;
 
                     for dev in root.audio-devices: Rectangle {
@@ -788,7 +796,7 @@ export component IslandWindow inherits Window {
                 }
 
                 // Общая громкость выбранного устройства
-                HorizontalLayout {
+                if root.show-master-volume: HorizontalLayout {
                     height: 26px;
                     spacing: 8px;
 
@@ -832,7 +840,7 @@ export component IslandWindow inherits Window {
                 }
 
                 // Громкость и полный мут/анмут микрофона
-                HorizontalLayout {
+                if root.show-mic: HorizontalLayout {
                     height: 26px;
                     spacing: 8px;
 
@@ -978,7 +986,7 @@ export component IslandWindow inherits Window {
                     height: 22px;
                     spacing: 4px;
 
-                    Rectangle {
+                    if root.show-mixer: Rectangle {
                         horizontal-stretch: 1;
                         border-radius: 5px;
                         background: mix-hdr.has-hover ? rgba(255, 255, 255, 0.07) : transparent;
@@ -1013,6 +1021,11 @@ export component IslandWindow inherits Window {
                         }
                     }
 
+                    if !root.show-mixer: Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+                    }
+
                     // Кнопки закрепления у любого края экрана
                     Rectangle {
                         border-radius: 6px;
@@ -1042,7 +1055,7 @@ export component IslandWindow inherits Window {
                 }
 
                 // Закреплённые источники (всегда видны даже когда выпадающий список свёрнут)
-                if !root.mixer-open && root.pinned-apps.length > 0: VerticalLayout {
+                if root.show-mixer && !root.mixer-open && root.pinned-apps.length > 0: VerticalLayout {
                     spacing: 2px;
                     for app in root.pinned-apps: MixerAppRow {
                         app: app;
@@ -1057,7 +1070,7 @@ export component IslandWindow inherits Window {
                 }
 
                 // Полный выпадающий список приложений
-                if root.mixer-open: VerticalLayout {
+                if root.show-mixer && root.mixer-open: VerticalLayout {
                     vertical-stretch: 1;
                     spacing: 4px;
 

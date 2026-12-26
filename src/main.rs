@@ -25,7 +25,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
     ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak,
 };
-use tray::{TrayAction, TrayHandles};
+use tray::{ElementKind, TrayAction, TrayHandles, VisibleElements};
 use updater::UpdateInfo;
 use window::{BackdropKind, MonitorBounds};
 use windows::Win32::Foundation::HWND;
@@ -255,21 +255,45 @@ impl IslandState {
         }
     }
 
+    fn visible_elements(&self) -> VisibleElements {
+        VisibleElements {
+            cover: self.cfg.show_cover,
+            title: self.cfg.show_title,
+            equalizer: self.cfg.show_equalizer,
+            media_controls: self.cfg.show_media_controls,
+            device_picker: self.cfg.show_device_picker,
+            master_volume: self.cfg.show_master_volume,
+            mic: self.cfg.show_mic,
+            mixer: self.cfg.show_mixer,
+        }
+    }
+
     fn target_expanded_h(&self) -> f32 {
-        let mut h = 256.0; // header + divider + device row + master + mic + style/monitor row + mixer header + paddings
-        if self.device_menu_open {
-            h += (self.device_count.min(5) as f32) * 26.0;
+        let mut h = 156.0; // header + divider + style/monitor row + mixer/dock header + paddings
+        if self.cfg.show_device_picker {
+            h += 32.0;
+            if self.device_menu_open {
+                h += (self.device_count.min(5) as f32) * 26.0;
+            }
         }
-        if self.cfg.mixer_open {
-            h += if self.app_count == 0 {
-                36.0
-            } else {
-                (self.app_count.min(6) as f32) * 32.0 + 4.0
-            };
-        } else if self.pinned_count > 0 {
-            h += (self.pinned_count.min(6) as f32) * 32.0;
+        if self.cfg.show_master_volume {
+            h += 34.0;
         }
-        (h + self.cfg.extra_h).max(240.0)
+        if self.cfg.show_mic {
+            h += 34.0;
+        }
+        if self.cfg.show_mixer {
+            if self.cfg.mixer_open {
+                h += if self.app_count == 0 {
+                    36.0
+                } else {
+                    (self.app_count.min(6) as f32) * 32.0 + 4.0
+                };
+            } else if self.pinned_count > 0 {
+                h += (self.pinned_count.min(6) as f32) * 32.0;
+            }
+        }
+        (h + self.cfg.extra_h).max(140.0)
     }
 
     fn target_size(&self) -> (f32, f32) {
@@ -394,6 +418,14 @@ impl IslandState {
         ui.set_active_monitor_idx(self.active_monitor.index as i32);
         ui.set_mixer_open(self.cfg.mixer_open);
         ui.set_device_menu_open(self.device_menu_open);
+        ui.set_show_cover(self.cfg.show_cover);
+        ui.set_show_title(self.cfg.show_title);
+        ui.set_show_equalizer(self.cfg.show_equalizer);
+        ui.set_show_media_controls(self.cfg.show_media_controls);
+        ui.set_show_device_picker(self.cfg.show_device_picker);
+        ui.set_show_master_volume(self.cfg.show_master_volume);
+        ui.set_show_mic(self.cfg.show_mic);
+        ui.set_show_mixer(self.cfg.show_mixer);
 
         if let Some(hwnd) = self.hwnd {
             let want_backdrop = clamped_opacity > 0.02 && clamped_chrome > 0.02;
@@ -798,6 +830,48 @@ fn toggle_manual_visibility(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Isl
             state.borrow_mut().pinned = false;
             set_expanded(state, ui_weak, false);
         }
+    }
+}
+
+fn toggle_element(
+    state: &Rc<RefCell<IslandState>>,
+    ui_weak: &Weak<IslandWindow>,
+    kind: ElementKind,
+) {
+    let (el, should_animate) = {
+        let mut st = state.borrow_mut();
+        match kind {
+            ElementKind::Cover => st.cfg.show_cover = !st.cfg.show_cover,
+            ElementKind::Title => st.cfg.show_title = !st.cfg.show_title,
+            ElementKind::Equalizer => st.cfg.show_equalizer = !st.cfg.show_equalizer,
+            ElementKind::MediaControls => st.cfg.show_media_controls = !st.cfg.show_media_controls,
+            ElementKind::DevicePicker => {
+                st.cfg.show_device_picker = !st.cfg.show_device_picker;
+                if !st.cfg.show_device_picker {
+                    st.device_menu_open = false;
+                }
+            }
+            ElementKind::MasterVolume => st.cfg.show_master_volume = !st.cfg.show_master_volume,
+            ElementKind::Mic => st.cfg.show_mic = !st.cfg.show_mic,
+            ElementKind::Mixer => st.cfg.show_mixer = !st.cfg.show_mixer,
+        }
+        st.cfg.save();
+        st.update_targets();
+        if let Some(ui) = ui_weak.upgrade() {
+            st.apply_geometry(&ui);
+        }
+        (
+            st.visible_elements(),
+            matches!(st.visibility, Visibility::Visible | Visibility::Showing),
+        )
+    };
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.set_elements_checked(el);
+        }
+    });
+    if should_animate {
+        ensure_spring_running(state, ui_weak);
     }
 }
 
@@ -1433,6 +1507,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_active_monitor_idx(active_monitor.index as i32);
     ui.set_mixer_open(loaded_cfg.mixer_open);
 
+    let initial_elements = VisibleElements {
+        cover: loaded_cfg.show_cover,
+        title: loaded_cfg.show_title,
+        equalizer: loaded_cfg.show_equalizer,
+        media_controls: loaded_cfg.show_media_controls,
+        device_picker: loaded_cfg.show_device_picker,
+        master_volume: loaded_cfg.show_master_volume,
+        mic: loaded_cfg.show_mic,
+        mixer: loaded_cfg.show_mixer,
+    };
+    ui.set_show_cover(initial_elements.cover);
+    ui.set_show_title(initial_elements.title);
+    ui.set_show_equalizer(initial_elements.equalizer);
+    ui.set_show_media_controls(initial_elements.media_controls);
+    ui.set_show_device_picker(initial_elements.device_picker);
+    ui.set_show_master_volume(initial_elements.master_volume);
+    ui.set_show_mic(initial_elements.mic);
+    ui.set_show_mixer(initial_elements.mixer);
+
     let active_mon_dev = active_monitor.device_name.clone();
     let state = Rc::new(RefCell::new(IslandState::new(
         loaded_cfg,
@@ -1449,6 +1542,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_edge,
         initial_style,
         initial_lang,
+        initial_elements,
         &monitors,
         &active_mon_dev,
         move |action| {
@@ -1480,6 +1574,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
                         {
                             set_language(&st, &ui_cb, lang);
+                        }
+                    });
+                }
+                TrayAction::ToggleElement(kind) => {
+                    let ui_cb = ui_tray.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            toggle_element(&st, &ui_cb, kind);
                         }
                     });
                 }

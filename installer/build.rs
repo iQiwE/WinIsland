@@ -73,6 +73,27 @@ fn compile_ico_to_res(ico_path: &Path, res_path: &Path) {
     }
 
     write_res_entry(&mut res, 14 /* RT_GROUP_ICON */, 1, &grp, 0x1030);
+
+    // Embed standard Windows asInvoker manifest (no UAC elevation required)
+    const MANIFEST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="0.1.1.0" processorArchitecture="amd64" name="WinIsland.Setup" type="win32"/>
+  <description>WinIsland Native Installer</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>"#;
+    write_res_entry(&mut res, 24 /* RT_MANIFEST */, 1, MANIFEST, 0x1030);
+
     fs::write(res_path, res).expect("Failed to write setup .res file");
 }
 
