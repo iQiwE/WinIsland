@@ -177,14 +177,18 @@ component MarqueeTitle inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
     in property <color> text-color: #f5f5fa;
+    in property <length> font-size: 12.5px;
+    in property <int> font-weight: 500;
 
     private property <length> overflow-px: Math.max(0px, measure.preferred-width - root.width);
-    private property <bool> scrolling: root.active && root.overflow-px > 4px;
-    private property <float> cycle-px: (measure.preferred-width + 28px) / 1px;
+    private property <bool> scrolling: root.active && root.overflow-px > 1px;
+    private property <float> cycle-px: (measure.preferred-width + 44px) / 1px;
     private property <float> offset-px: root.scrolling
-        ? Math.mod((animation-tick() / 1s) * 28.0, root.cycle-px)
+        ? Math.mod((animation-tick() / 1s) * 32.0, root.cycle-px)
         : 0.0;
 
+    min-width: 0px;
+    preferred-width: 0px;
     height: 20px;
     clip: true;
     background: transparent;
@@ -192,8 +196,8 @@ component MarqueeTitle inherits Rectangle {
     measure := Text {
         visible: false;
         text: root.text;
-        font-size: 12.5px;
-        font-weight: 500;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
     }
 
     if !root.scrolling: Text {
@@ -202,8 +206,8 @@ component MarqueeTitle inherits Rectangle {
         width: root.width;
         height: root.height;
         text: root.text;
-        font-size: 12.5px;
-        font-weight: 500;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
         color: root.text-color;
         vertical-alignment: center;
         overflow: elide;
@@ -214,8 +218,8 @@ component MarqueeTitle inherits Rectangle {
         y: 0px;
         height: root.height;
         text: root.text;
-        font-size: 12.5px;
-        font-weight: 500;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
         color: root.text-color;
         vertical-alignment: center;
     }
@@ -225,8 +229,8 @@ component MarqueeTitle inherits Rectangle {
         y: 0px;
         height: root.height;
         text: root.text;
-        font-size: 12.5px;
-        font-weight: 500;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
         color: root.text-color;
         vertical-alignment: center;
     }
@@ -378,10 +382,7 @@ export component IslandWindow inherits Window {
     in property <string> selected-device-name: "Устройство по умолчанию";
     in property <bool> device-menu-open: false;
     in property <bool> mixer-open: false;
-    in property <bool> show-cover: true;
-    in property <bool> show-title: true;
-    in property <bool> show-equalizer: true;
-    in property <bool> show-media-controls: true;
+    in property <bool> show-player: true;
     in property <bool> show-device-picker: true;
     in property <bool> show-master-volume: true;
     in property <bool> show-mic: true;
@@ -477,53 +478,52 @@ export component IslandWindow inherits Window {
                 }
             }
 
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 12px;
-                spacing: 8px;
-                alignment: center;
+            // Explicit pixel layout avoids Slint HorizontalLayout shrinking MarqueeTitle to 0px.
+            if root.show-player: Rectangle {
+                x: 12px;
+                y: (parent.height - self.height) / 2;
+                width: 22px;
+                height: 22px;
+                border-radius: 6px;
+                background: rgba(255, 255, 255, 0.08);
+                opacity: root.chrome-opacity;
+                clip: true;
 
-                if root.show-cover: Rectangle {
-                    width: 22px;
-                    height: 22px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 6px;
-                    background: rgba(255, 255, 255, 0.08);
-                    opacity: root.chrome-opacity;
-                    clip: true;
-
-                    if root.has-cover: Image {
-                        width: parent.width;
-                        height: parent.height;
-                        source: root.cover-art;
-                        image-fit: cover;
-                    }
-
-                    if !root.has-cover: Path {
-                        x: 5px;
-                        y: 5px;
-                        width: 12px;
-                        height: 12px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        commands: root.icon-note;
-                        fill: rgba(255, 255, 255, 0.65);
-                    }
+                if root.has-cover: Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.cover-art;
+                    image-fit: cover;
                 }
 
-                if root.show-title: MarqueeTitle {
-                    horizontal-stretch: 1;
-                    y: (parent.height - self.height) / 2;
-                    text: root.has-media ? root.track-title : "WinIsland";
-                    text-color: #f5f5fa;
-                    active: root.is-playing && !root.expanded;
+                if !root.has-cover: Path {
+                    x: 5px;
+                    y: 5px;
+                    width: 12px;
+                    height: 12px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: root.icon-note;
+                    fill: rgba(255, 255, 255, 0.65);
                 }
+            }
 
-                if root.show-equalizer: MiniEqualizer {
-                    y: (parent.height - self.height) / 2;
-                    playing: root.is-playing;
-                    opacity: root.chrome-opacity;
-                }
+            MarqueeTitle {
+                x: root.show-player ? 42px : 14px;
+                y: (parent.height - self.height) / 2;
+                width: root.show-player
+                    ? Math.max(0px, parent.width - 42px - 36px)
+                    : Math.max(0px, parent.width - 28px);
+                text: (root.show-player && root.has-media) ? root.track-title : "WinIsland";
+                text-color: #f5f5fa;
+                active: root.show-player && root.is-playing && !root.expanded;
+            }
+
+            if root.show-player: MiniEqualizer {
+                x: parent.width - self.width - 14px;
+                y: (parent.height - self.height) / 2;
+                playing: root.is-playing;
+                opacity: root.chrome-opacity;
             }
         }
 
@@ -557,7 +557,7 @@ export component IslandWindow inherits Window {
                 spacing: 10px;
                 alignment: center;
 
-                if root.show-cover: Rectangle {
+                if root.show-player: Rectangle {
                     x: (parent.width - self.width) / 2;
                     width: 24px;
                     height: 24px;
@@ -584,7 +584,7 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                if root.show-equalizer: MiniEqualizer {
+                if root.show-player: MiniEqualizer {
                     x: (parent.width - self.width) / 2;
                     playing: root.is-playing;
                 }
@@ -605,12 +605,12 @@ export component IslandWindow inherits Window {
                 padding: 14px;
                 spacing: 8px;
 
-                // Верхний ряд: обложка + метаданные + управление
-                HorizontalLayout {
+                // Верхний ряд: обложка + метаданные + управление (скрывается целиком)
+                if root.show-player: HorizontalLayout {
                     spacing: 12px;
                     height: 54px;
 
-                    if root.show-cover: Rectangle {
+                    Rectangle {
                         width: 52px;
                         height: 52px;
                         y: 1px;
@@ -649,14 +649,14 @@ export component IslandWindow inherits Window {
                         alignment: center;
                         spacing: 3px;
 
-                        Text {
+                        MarqueeTitle {
                             text: root.has-media
                                 ? root.track-title
                                 : (root.lang-idx == 0 ? "Nothing playing" : "Ничего не воспроизводится");
                             font-size: 13.5px;
                             font-weight: 600;
-                            color: #f5f5fa;
-                            overflow: elide;
+                            text-color: #f5f5fa;
+                            active: root.has-media && root.is-playing && root.expanded;
                         }
 
                         Text {
@@ -671,7 +671,7 @@ export component IslandWindow inherits Window {
                         }
                     }
 
-                    if root.show-media-controls: HorizontalLayout {
+                    HorizontalLayout {
                         spacing: 4px;
                         alignment: center;
 
@@ -705,7 +705,7 @@ export component IslandWindow inherits Window {
                     }
                 }
 
-                Rectangle {
+                if root.show-player: Rectangle {
                     height: 1px;
                     background: rgba(255, 255, 255, 0.08);
                 }

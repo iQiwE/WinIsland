@@ -149,10 +149,7 @@ pub struct AppConfig {
     /// Список закреплённых приложений (в нижнем регистре), которые всегда видны сверху.
     pub pinned_apps: Vec<String>,
     /// Видимость отдельных элементов на островке (переключаются из трея).
-    pub show_cover: bool,
-    pub show_title: bool,
-    pub show_equalizer: bool,
-    pub show_media_controls: bool,
+    pub show_player: bool,
     pub show_device_picker: bool,
     pub show_master_volume: bool,
     pub show_mic: bool,
@@ -173,10 +170,7 @@ impl Default for AppConfig {
             locked: false,
             mixer_open: false,
             pinned_apps: Vec::new(),
-            show_cover: true,
-            show_title: true,
-            show_equalizer: true,
-            show_media_controls: true,
+            show_player: true,
             show_device_picker: true,
             show_master_volume: true,
             show_mic: true,
@@ -253,10 +247,7 @@ impl AppConfig {
                         .filter(|s| !s.is_empty())
                         .collect();
                 }
-                "show_cover" => cfg.show_cover = matches!(val, "1" | "true" | "yes"),
-                "show_title" => cfg.show_title = matches!(val, "1" | "true" | "yes"),
-                "show_equalizer" => cfg.show_equalizer = matches!(val, "1" | "true" | "yes"),
-                "show_media_controls" => cfg.show_media_controls = matches!(val, "1" | "true" | "yes"),
+                "show_player" => cfg.show_player = matches!(val, "1" | "true" | "yes"),
                 "show_device_picker" => cfg.show_device_picker = matches!(val, "1" | "true" | "yes"),
                 "show_master_volume" => cfg.show_master_volume = matches!(val, "1" | "true" | "yes"),
                 "show_mic" => cfg.show_mic = matches!(val, "1" | "true" | "yes"),
@@ -299,10 +290,7 @@ impl AppConfig {
             out.push_str(&format!("pinned_apps={}\n", self.pinned_apps.join(",")));
         }
         let b = |v: bool| if v { "true" } else { "false" };
-        out.push_str(&format!("show_cover={}\n", b(self.show_cover)));
-        out.push_str(&format!("show_title={}\n", b(self.show_title)));
-        out.push_str(&format!("show_equalizer={}\n", b(self.show_equalizer)));
-        out.push_str(&format!("show_media_controls={}\n", b(self.show_media_controls)));
+        out.push_str(&format!("show_player={}\n", b(self.show_player)));
         out.push_str(&format!("show_device_picker={}\n", b(self.show_device_picker)));
         out.push_str(&format!("show_master_volume={}\n", b(self.show_master_volume)));
         out.push_str(&format!("show_mic={}\n", b(self.show_mic)));

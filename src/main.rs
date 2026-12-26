@@ -257,10 +257,7 @@ impl IslandState {
 
     fn visible_elements(&self) -> VisibleElements {
         VisibleElements {
-            cover: self.cfg.show_cover,
-            title: self.cfg.show_title,
-            equalizer: self.cfg.show_equalizer,
-            media_controls: self.cfg.show_media_controls,
+            player: self.cfg.show_player,
             device_picker: self.cfg.show_device_picker,
             master_volume: self.cfg.show_master_volume,
             mic: self.cfg.show_mic,
@@ -269,7 +266,10 @@ impl IslandState {
     }
 
     fn target_expanded_h(&self) -> f32 {
-        let mut h = 156.0; // header + divider + style/monitor row + mixer/dock header + paddings
+        let mut h = 92.0; // style/monitor row + mixer/dock header + paddings
+        if self.cfg.show_player {
+            h += 70.0; // cover/title/controls + divider
+        }
         if self.cfg.show_device_picker {
             h += 32.0;
             if self.device_menu_open {
@@ -293,7 +293,7 @@ impl IslandState {
                 h += (self.pinned_count.min(6) as f32) * 32.0;
             }
         }
-        (h + self.cfg.extra_h).max(140.0)
+        (h + self.cfg.extra_h).max(104.0)
     }
 
     fn target_size(&self) -> (f32, f32) {
@@ -418,10 +418,7 @@ impl IslandState {
         ui.set_active_monitor_idx(self.active_monitor.index as i32);
         ui.set_mixer_open(self.cfg.mixer_open);
         ui.set_device_menu_open(self.device_menu_open);
-        ui.set_show_cover(self.cfg.show_cover);
-        ui.set_show_title(self.cfg.show_title);
-        ui.set_show_equalizer(self.cfg.show_equalizer);
-        ui.set_show_media_controls(self.cfg.show_media_controls);
+        ui.set_show_player(self.cfg.show_player);
         ui.set_show_device_picker(self.cfg.show_device_picker);
         ui.set_show_master_volume(self.cfg.show_master_volume);
         ui.set_show_mic(self.cfg.show_mic);
@@ -841,10 +838,7 @@ fn toggle_element(
     let (el, should_animate) = {
         let mut st = state.borrow_mut();
         match kind {
-            ElementKind::Cover => st.cfg.show_cover = !st.cfg.show_cover,
-            ElementKind::Title => st.cfg.show_title = !st.cfg.show_title,
-            ElementKind::Equalizer => st.cfg.show_equalizer = !st.cfg.show_equalizer,
-            ElementKind::MediaControls => st.cfg.show_media_controls = !st.cfg.show_media_controls,
+            ElementKind::Player => st.cfg.show_player = !st.cfg.show_player,
             ElementKind::DevicePicker => {
                 st.cfg.show_device_picker = !st.cfg.show_device_picker;
                 if !st.cfg.show_device_picker {
@@ -1508,19 +1502,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_mixer_open(loaded_cfg.mixer_open);
 
     let initial_elements = VisibleElements {
-        cover: loaded_cfg.show_cover,
-        title: loaded_cfg.show_title,
-        equalizer: loaded_cfg.show_equalizer,
-        media_controls: loaded_cfg.show_media_controls,
+        player: loaded_cfg.show_player,
         device_picker: loaded_cfg.show_device_picker,
         master_volume: loaded_cfg.show_master_volume,
         mic: loaded_cfg.show_mic,
         mixer: loaded_cfg.show_mixer,
     };
-    ui.set_show_cover(initial_elements.cover);
-    ui.set_show_title(initial_elements.title);
-    ui.set_show_equalizer(initial_elements.equalizer);
-    ui.set_show_media_controls(initial_elements.media_controls);
+    ui.set_show_player(initial_elements.player);
     ui.set_show_device_picker(initial_elements.device_picker);
     ui.set_show_master_volume(initial_elements.master_volume);
     ui.set_show_mic(initial_elements.mic);

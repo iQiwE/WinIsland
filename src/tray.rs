@@ -6,10 +6,7 @@ use crate::window::MonitorBounds;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElementKind {
-    Cover,
-    Title,
-    Equalizer,
-    MediaControls,
+    Player,
     DevicePicker,
     MasterVolume,
     Mic,
@@ -18,10 +15,7 @@ pub enum ElementKind {
 
 #[derive(Debug, Clone, Copy)]
 pub struct VisibleElements {
-    pub cover: bool,
-    pub title: bool,
-    pub equalizer: bool,
-    pub media_controls: bool,
+    pub player: bool,
     pub device_picker: bool,
     pub master_volume: bool,
     pub mic: bool,
@@ -54,10 +48,7 @@ pub struct TrayHandles {
     pub dock_left: CheckMenuItem,
     pub dock_right: CheckMenuItem,
     pub elements_menu: Submenu,
-    pub el_cover: CheckMenuItem,
-    pub el_title: CheckMenuItem,
-    pub el_equalizer: CheckMenuItem,
-    pub el_media_controls: CheckMenuItem,
+    pub el_player: CheckMenuItem,
     pub el_device_picker: CheckMenuItem,
     pub el_master_volume: CheckMenuItem,
     pub el_mic: CheckMenuItem,
@@ -94,10 +85,7 @@ impl TrayHandles {
     }
 
     pub fn set_elements_checked(&self, el: VisibleElements) {
-        self.el_cover.set_checked(el.cover);
-        self.el_title.set_checked(el.title);
-        self.el_equalizer.set_checked(el.equalizer);
-        self.el_media_controls.set_checked(el.media_controls);
+        self.el_player.set_checked(el.player);
         self.el_device_picker.set_checked(el.device_picker);
         self.el_master_volume.set_checked(el.master_volume);
         self.el_mic.set_checked(el.mic);
@@ -118,10 +106,7 @@ impl TrayHandles {
                 self.dock_left.set_text("Left");
                 self.dock_right.set_text("Right");
                 self.elements_menu.set_text("Visible Elements");
-                self.el_cover.set_text("Cover Art");
-                self.el_title.set_text("Track Title");
-                self.el_equalizer.set_text("Mini Equalizer");
-                self.el_media_controls.set_text("Media Controls");
+                self.el_player.set_text("Media Player");
                 self.el_device_picker.set_text("Output Device Switcher");
                 self.el_master_volume.set_text("Master Volume");
                 self.el_mic.set_text("Microphone");
@@ -150,10 +135,7 @@ impl TrayHandles {
                 self.dock_left.set_text("Слева");
                 self.dock_right.set_text("Справа");
                 self.elements_menu.set_text("Элементы на островке");
-                self.el_cover.set_text("Обложка трека");
-                self.el_title.set_text("Название трека");
-                self.el_equalizer.set_text("Мини-эквалайзер");
-                self.el_media_controls.set_text("Кнопки плеера");
+                self.el_player.set_text("Плеер (обложка, трек, кнопки)");
                 self.el_device_picker.set_text("Выбор устройства вывода");
                 self.el_master_volume.set_text("Общая громкость");
                 self.el_mic.set_text("Микрофон");
@@ -254,18 +236,17 @@ where
     dock_menu.append(&dock_right).map_err(|e| e.to_string())?;
 
     let elements_menu = Submenu::new(if en { "Visible Elements" } else { "Элементы на островке" }, true);
-    let el_cover = CheckMenuItem::new(if en { "Cover Art" } else { "Обложка трека" }, true, elements.cover, None);
-    let el_title = CheckMenuItem::new(if en { "Track Title" } else { "Название трека" }, true, elements.title, None);
-    let el_equalizer = CheckMenuItem::new(if en { "Mini Equalizer" } else { "Мини-эквалайзер" }, true, elements.equalizer, None);
-    let el_media_controls = CheckMenuItem::new(if en { "Media Controls" } else { "Кнопки плеера" }, true, elements.media_controls, None);
+    let el_player = CheckMenuItem::new(
+        if en { "Media Player" } else { "Плеер (обложка, трек, кнопки)" },
+        true,
+        elements.player,
+        None,
+    );
     let el_device_picker = CheckMenuItem::new(if en { "Output Device Switcher" } else { "Выбор устройства вывода" }, true, elements.device_picker, None);
     let el_master_volume = CheckMenuItem::new(if en { "Master Volume" } else { "Общая громкость" }, true, elements.master_volume, None);
     let el_mic = CheckMenuItem::new(if en { "Microphone" } else { "Микрофон" }, true, elements.mic, None);
     let el_mixer = CheckMenuItem::new(if en { "App Mixer" } else { "Микшер приложений" }, true, elements.mixer, None);
-    elements_menu.append(&el_cover).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_title).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_equalizer).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_media_controls).map_err(|e| e.to_string())?;
+    elements_menu.append(&el_player).map_err(|e| e.to_string())?;
     elements_menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
     elements_menu.append(&el_device_picker).map_err(|e| e.to_string())?;
     elements_menu.append(&el_master_volume).map_err(|e| e.to_string())?;
@@ -351,10 +332,7 @@ where
     let reset_id = reset_item.id().clone();
     let lang_en_id = lang_en.id().clone();
     let lang_ru_id = lang_ru.id().clone();
-    let el_cover_id = el_cover.id().clone();
-    let el_title_id = el_title.id().clone();
-    let el_eq_id = el_equalizer.id().clone();
-    let el_media_id = el_media_controls.id().clone();
+    let el_player_id = el_player.id().clone();
     let el_dev_id = el_device_picker.id().clone();
     let el_master_id = el_master_volume.id().clone();
     let el_mic_id = el_mic.id().clone();
@@ -374,14 +352,8 @@ where
             on_action(TrayAction::SetLanguage(Language::En));
         } else if event.id == lang_ru_id {
             on_action(TrayAction::SetLanguage(Language::Ru));
-        } else if event.id == el_cover_id {
-            on_action(TrayAction::ToggleElement(ElementKind::Cover));
-        } else if event.id == el_title_id {
-            on_action(TrayAction::ToggleElement(ElementKind::Title));
-        } else if event.id == el_eq_id {
-            on_action(TrayAction::ToggleElement(ElementKind::Equalizer));
-        } else if event.id == el_media_id {
-            on_action(TrayAction::ToggleElement(ElementKind::MediaControls));
+        } else if event.id == el_player_id {
+            on_action(TrayAction::ToggleElement(ElementKind::Player));
         } else if event.id == el_dev_id {
             on_action(TrayAction::ToggleElement(ElementKind::DevicePicker));
         } else if event.id == el_master_id {
@@ -434,10 +406,7 @@ where
         dock_left,
         dock_right,
         elements_menu,
-        el_cover,
-        el_title,
-        el_equalizer,
-        el_media_controls,
+        el_player,
         el_device_picker,
         el_master_volume,
         el_mic,

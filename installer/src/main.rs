@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW,
     SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     CW_USEDEFAULT, DI_NORMAL, ES_AUTOHSCROLL, HICON, HMENU, IDC_ARROW, IMAGE_ICON, LR_SHARED,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, SM_CXSCREEN,
+    MB_ICONERROR, MB_OK, MSG, SM_CXSCREEN,
     SM_CYSCREEN, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
     WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const APP_NAME: &str = "WinIsland";
-const APP_VERSION: &str = "0.1.1";
+const APP_VERSION: &str = "0.1.2";
 const APP_PUBLISHER: &str = "WinIsland";
 const APP_EXE_NAME: &str = "win-island.exe";
 const UNINSTALL_EXE_NAME: &str = "uninstall.exe";
@@ -88,6 +88,9 @@ const COL_TEXT_DIM: COLORREF = rgb(0x6D, 0x76, 0x8C);
 const COL_ACCENT: COLORREF = rgb(0x6C, 0xE5, 0xA5);
 const COL_ACCENT_HOVER: COLORREF = rgb(0x82, 0xED, 0xB4);
 const COL_ACCENT_TEXT: COLORREF = rgb(0x0D, 0x14, 0x12);
+const COL_DANGER: COLORREF = rgb(0xEE, 0x64, 0x64);
+const COL_DANGER_HOVER: COLORREF = rgb(0xF6, 0x7A, 0x7A);
+const COL_DANGER_TEXT: COLORREF = rgb(0x16, 0x0B, 0x0B);
 const COL_BTN_DARK: COLORREF = rgb(0x25, 0x2B, 0x3B);
 const COL_BTN_DARK_HOVER: COLORREF = rgb(0x30, 0x38, 0x4C);
 const COL_ROW_HOVER: COLORREF = rgb(0x22, 0x28, 0x38);
@@ -107,6 +110,10 @@ enum HoverTarget {
 
 #[derive(Clone)]
 struct UiState {
+    uninstall_mode: bool,
+    remove_config: bool,
+    pending_delete_dir: Option<PathBuf>,
+    install_dir_display: String,
     chk: [bool; 4], // start_menu, desktop, autostart, launch_after
     lang_ru: bool,  // false = English (default), true = Russian
     hover: HoverTarget,
@@ -125,6 +132,7 @@ struct UiState {
 }
 
 static mut UI: Option<UiState> = None;
+static mut START_UNINSTALL_MODE: bool = false;
 
 fn rect_lang_en() -> RECT {
     RECT { left: 454, top: 24, right: 486, bottom: 46 }
@@ -405,30 +413,27 @@ fn show_msg(
     unsafe { MessageBoxW(parent, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), flags).0 }
 }
 
-fn perform_uninstall(silent: bool) {
-    if !silent {
-        let ans = show_msg(
-            HWND(std::ptr::null_mut()),
-            "Удаление WinIsland",
-            "Удалить WinIsland с этого компьютера?",
-            MB_YESNO | MB_ICONQUESTION,
-        );
-        if ans != 6 {
-            return;
-        }
-    }
-
-    let remove_config = if !silent {
-        show_msg(
-            HWND(std::ptr::null_mut()),
-            "Удаление WinIsland",
-            "Удалить также сохранённые настройки позиции и размера?",
-            MB_YESNO | MB_ICONQUESTION,
-        ) == 6
-    } else {
-        false
+fn read_saved_lang_ru() -> bool {
+    let Some(cfg_dir) = config_dir_path() else {
+        return false;
     };
+    let Ok(content) = fs::read_to_string(cfg_dir.join("config.ini")) else {
+        return false;
+    };
+    content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("lang="))
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("ru"))
+}
 
+fn current_install_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(default_install_dir)
+}
+
+fn perform_uninstall_steps(remove_config: bool) -> PathBuf {
     stop_running_app();
     set_autostart(false, Path::new(""));
 
@@ -449,29 +454,38 @@ fn perform_uninstall(silent: bool) {
         }
     }
 
-    let install_dir = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(default_install_dir);
-
+    let install_dir = current_install_dir();
     let _ = fs::remove_file(install_dir.join(APP_EXE_NAME));
+    install_dir
+}
 
-    let cmd_str = format!(
-        "ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"",
-        install_dir.display()
+/// Запускает отложенное удаление `uninstall.exe` и папки установки через временный `.bat` в `%TEMP%`
+/// строго ПОСЛЕ закрытия окна (без проблем с экранированием кавычек в `cmd /C`).
+fn schedule_self_delete(install_dir: &Path) {
+    let temp_dir = env::temp_dir();
+    let bat_path = temp_dir.join("winisland-cleanup.bat");
+    let dir_s = install_dir.to_string_lossy();
+    let exe_s = install_dir.join(UNINSTALL_EXE_NAME).to_string_lossy().to_string();
+
+    let bat = format!(
+        "@echo off\r\n\
+         chcp 65001 >nul\r\n\
+         for /L %%i in (1,1,15) do (\r\n\
+             del /f /q \"{exe_s}\" >nul 2>&1\r\n\
+             rmdir /s /q \"{dir_s}\" >nul 2>&1\r\n\
+             if not exist \"{dir_s}\" goto done\r\n\
+             ping 127.0.0.1 -n 2 >nul\r\n\
+         )\r\n\
+         :done\r\n\
+         del /f /q \"%~f0\" >nul 2>&1\r\n"
     );
-    let _ = Command::new("cmd")
-        .args(["/C", &cmd_str])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
 
-    if !silent {
-        show_msg(
-            HWND(std::ptr::null_mut()),
-            "Удаление WinIsland",
-            "WinIsland успешно удалён.",
-            MB_OK | MB_ICONINFORMATION,
-        );
+    if fs::write(&bat_path, bat).is_ok() {
+        let _ = Command::new("cmd")
+            .args(["/C", &bat_path.to_string_lossy()])
+            .current_dir(&temp_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
@@ -713,7 +727,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
     );
 
     if st.finished {
-        // Карточка успешной установки
+        // Карточка успешной установки / удаления
         fill_round_rect(
             hdc,
             RECT { left: 24, top: 128, right: 520, bottom: 320 },
@@ -736,11 +750,28 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
         SelectObject(hdc, old_p);
         let _ = DeleteObject(pen);
 
+        let done_title = if st.uninstall_mode {
+            if st.lang_ru { "WinIsland удалён" } else { "WinIsland Removed" }
+        } else if st.lang_ru {
+            "Установка завершена"
+        } else {
+            "Installation Complete"
+        };
+        let done_sub = if st.uninstall_mode {
+            if st.lang_ru {
+                "Папка и ярлыки будут полностью очищены после закрытия окна."
+            } else {
+                "Remaining folder and uninstaller will be removed on close."
+            }
+        } else {
+            st.installed_path.as_str()
+        };
+
         draw_text_line(
             hdc,
             st.f_title,
             COL_TEXT,
-            if st.lang_ru { "Установка завершена" } else { "Installation Complete" },
+            done_title,
             RECT { left: 40, top: 226, right: 504, bottom: 258 },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
@@ -748,8 +779,8 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             hdc,
             st.f_body,
             COL_TEXT_MUTED,
-            &st.installed_path,
-            RECT { left: 48, top: 266, right: 496, bottom: 292 },
+            done_sub,
+            RECT { left: 38, top: 266, right: 506, bottom: 292 },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
 
@@ -767,6 +798,124 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
             COL_ACCENT_TEXT,
             if st.lang_ru { "Готово" } else { "Done" },
             r_done,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    } else if st.uninstall_mode {
+        // Единое окно удаления в стиле WinIsland
+        fill_round_rect(
+            hdc,
+            RECT { left: 24, top: 126, right: 520, bottom: 320 },
+            14,
+            COL_CARD,
+            Some(COL_CARD_BORDER),
+        );
+        draw_text_line(
+            hdc,
+            st.f_label,
+            COL_DANGER,
+            if st.lang_ru { "УДАЛЕНИЕ ПРИЛОЖЕНИЯ" } else { "UNINSTALL APPLICATION" },
+            RECT { left: 42, top: 146, right: 420, bottom: 164 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text_line(
+            hdc,
+            st.f_title,
+            COL_TEXT,
+            if st.lang_ru { "Удалить WinIsland?" } else { "Remove WinIsland?" },
+            RECT { left: 42, top: 170, right: 500, bottom: 204 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text_line(
+            hdc,
+            st.f_body,
+            COL_TEXT_MUTED,
+            &st.install_dir_display,
+            RECT { left: 42, top: 208, right: 500, bottom: 230 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let rr = rect_chk(0);
+        let chk_rc = RECT { left: 36, top: 254, right: 508, bottom: 282 };
+        if st.hover == HoverTarget::Chk(0) {
+            fill_round_rect(hdc, chk_rc, 7, COL_ROW_HOVER, None);
+        }
+        let box_rc = RECT {
+            left: chk_rc.left + 8,
+            top: chk_rc.top + 5,
+            right: chk_rc.left + 26,
+            bottom: chk_rc.top + 23,
+        };
+        if st.remove_config {
+            fill_round_rect(hdc, box_rc, 5, COL_ACCENT, None);
+            let pen = CreatePen(PS_SOLID, 2, COL_ACCENT_TEXT);
+            let old_p = SelectObject(hdc, pen);
+            let _ = MoveToEx(hdc, box_rc.left + 4, box_rc.top + 9, None);
+            let _ = LineTo(hdc, box_rc.left + 7, box_rc.top + 12);
+            let _ = LineTo(hdc, box_rc.left + 14, box_rc.top + 5);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(pen);
+        } else {
+            fill_round_rect(hdc, box_rc, 5, COL_INPUT_BG, Some(COL_INPUT_BORDER));
+        }
+        let _ = rr;
+        draw_text_line(
+            hdc,
+            st.f_body,
+            if st.remove_config { COL_TEXT } else { COL_TEXT_MUTED },
+            if st.lang_ru {
+                "Также удалить сохранённые настройки и позицию"
+            } else {
+                "Also remove saved settings and layout"
+            },
+            RECT { left: chk_rc.left + 36, top: chk_rc.top, right: chk_rc.right - 8, bottom: chk_rc.bottom },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let div = RECT { left: 0, top: 358, right: w, bottom: 359 };
+        let bd = CreateSolidBrush(COL_DIVIDER);
+        FillRect(hdc, &div, bd);
+        let _ = DeleteObject(bd);
+
+        draw_text_line(
+            hdc,
+            st.f_small,
+            COL_TEXT_DIM,
+            if st.lang_ru { "Очистит ярлыки, автозапуск и папку" } else { "Removes shortcuts, autostart & files" },
+            RECT { left: 26, top: 368, right: 260, bottom: 404 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let rc_cancel = rect_cancel();
+        fill_round_rect(
+            hdc,
+            rc_cancel,
+            9,
+            if st.hover == HoverTarget::Cancel { COL_BTN_DARK_HOVER } else { COL_BTN_DARK },
+            Some(COL_INPUT_BORDER),
+        );
+        draw_text_line(
+            hdc,
+            st.f_body,
+            COL_TEXT,
+            if st.lang_ru { "Отмена" } else { "Cancel" },
+            rc_cancel,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        let rc_uninst = rect_install();
+        fill_round_rect(
+            hdc,
+            rc_uninst,
+            9,
+            if st.hover == HoverTarget::Install { COL_DANGER_HOVER } else { COL_DANGER },
+            None,
+        );
+        draw_text_line(
+            hdc,
+            st.f_btn,
+            COL_DANGER_TEXT,
+            if st.lang_ru { "Удалить" } else { "Uninstall" },
+            rc_uninst,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
     } else {
@@ -927,7 +1076,7 @@ unsafe fn paint_ui(hwnd: HWND, st: &UiState) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-fn hit_test(x: i32, y: i32, finished: bool) -> HoverTarget {
+fn hit_test(x: i32, y: i32, finished: bool, uninstall_mode: bool) -> HoverTarget {
     if pt_in(&rect_lang_en(), x, y) {
         return HoverTarget::LangEn;
     }
@@ -940,6 +1089,18 @@ fn hit_test(x: i32, y: i32, finished: bool) -> HoverTarget {
         } else {
             HoverTarget::None
         };
+    }
+    if uninstall_mode {
+        if pt_in(&rect_install(), x, y) {
+            return HoverTarget::Install;
+        }
+        if pt_in(&rect_cancel(), x, y) {
+            return HoverTarget::Cancel;
+        }
+        if pt_in(&RECT { left: 36, top: 254, right: 508, bottom: 282 }, x, y) {
+            return HoverTarget::Chk(0);
+        }
+        return HoverTarget::None;
     }
     if pt_in(&rect_browse(), x, y) {
         return HoverTarget::Browse;
@@ -980,11 +1141,16 @@ unsafe extern "system" fn wnd_proc(
             let f_small = make_font(11, FW_NORMAL.0 as i32);
 
             let def_dir = to_wide(&default_install_dir().to_string_lossy());
+            let edit_style = if START_UNINSTALL_MODE {
+                WINDOW_STYLE(WS_CHILD.0 | ES_AUTOHSCROLL as u32)
+            } else {
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32)
+            };
             let h_edit = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("EDIT"),
                 PCWSTR(def_dir.as_ptr()),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+                edit_style,
                 48,
                 158,
                 352,
@@ -997,9 +1163,14 @@ unsafe extern "system" fn wnd_proc(
             .unwrap();
             SendMessageW(h_edit, WM_SETFONT, WPARAM(f_body.0 as usize), LPARAM(1));
 
+            let lang_ru = if START_UNINSTALL_MODE { read_saved_lang_ru() } else { false };
             UI = Some(UiState {
+                uninstall_mode: START_UNINSTALL_MODE,
+                remove_config: false,
+                pending_delete_dir: None,
+                install_dir_display: current_install_dir().display().to_string(),
                 chk: [true, true, false, true],
-                lang_ru: false, // English by default
+                lang_ru,
                 hover: HoverTarget::None,
                 finished: false,
                 installed_path: String::new(),
@@ -1030,7 +1201,7 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(ref mut st) = UI {
-                let next = hit_test(x, y, st.finished);
+                let next = hit_test(x, y, st.finished, st.uninstall_mode);
                 if next != st.hover {
                     st.hover = next;
                     let _ = InvalidateRect(hwnd, None, false);
@@ -1042,20 +1213,26 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let action = if let Some(ref mut st) = UI {
-                let hit = hit_test(x, y, st.finished);
+                let hit = hit_test(x, y, st.finished, st.uninstall_mode);
                 match hit {
                     HoverTarget::Chk(idx) => {
-                        st.chk[idx] = !st.chk[idx];
+                        if st.uninstall_mode {
+                            st.remove_config = !st.remove_config;
+                        } else {
+                            st.chk[idx] = !st.chk[idx];
+                        }
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     HoverTarget::LangEn => {
                         st.lang_ru = false;
-                        let _ = SetWindowTextW(hwnd, w!("WinIsland Setup"));
+                        let title = if st.uninstall_mode { w!("Uninstall WinIsland") } else { w!("WinIsland Setup") };
+                        let _ = SetWindowTextW(hwnd, title);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     HoverTarget::LangRu => {
                         st.lang_ru = true;
-                        let _ = SetWindowTextW(hwnd, w!("Установка WinIsland"));
+                        let title = if st.uninstall_mode { w!("Удаление WinIsland") } else { w!("Установка WinIsland") };
+                        let _ = SetWindowTextW(hwnd, title);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     _ => {}
@@ -1077,9 +1254,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 HoverTarget::Install => {
-                    let (finished, opts) = if let Some(ref st) = UI {
+                    let (finished, uninstall_mode, remove_cfg, opts) = if let Some(ref st) = UI {
                         if st.finished {
-                            (true, None)
+                            (true, st.uninstall_mode, st.remove_config, None)
+                        } else if st.uninstall_mode {
+                            (false, true, st.remove_config, None)
                         } else {
                             let dir_str = get_window_string(st.h_edit);
                             let dir = if dir_str.trim().is_empty() {
@@ -1088,6 +1267,8 @@ unsafe extern "system" fn wnd_proc(
                                 PathBuf::from(dir_str.trim())
                             };
                             (
+                                false,
+                                false,
                                 false,
                                 Some(InstallOptions {
                                     dir,
@@ -1100,11 +1281,23 @@ unsafe extern "system" fn wnd_proc(
                             )
                         }
                     } else {
-                        (true, None)
+                        (true, false, false, None)
                     };
 
                     if finished {
+                        if let Some(ref mut st) = UI {
+                            if let Some(dir) = st.pending_delete_dir.take() {
+                                schedule_self_delete(&dir);
+                            }
+                        }
                         PostQuitMessage(0);
+                    } else if uninstall_mode {
+                        let dir = perform_uninstall_steps(remove_cfg);
+                        if let Some(ref mut st) = UI {
+                            st.finished = true;
+                            st.pending_delete_dir = Some(dir);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     } else if let Some(opts) = opts {
                         match perform_install(&opts) {
                             Ok(exe) => {
@@ -1118,7 +1311,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                             Err(err) => {
-                                show_msg(hwnd, "Ошибка установки", &err, MB_OK | MB_ICONERROR);
+                                show_msg(hwnd, "Install Error", &err, MB_OK | MB_ICONERROR);
                             }
                         }
                     }
@@ -1135,6 +1328,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_CLOSE | WM_DESTROY => {
+            if let Some(ref mut st) = UI {
+                if let Some(dir) = st.pending_delete_dir.take() {
+                    schedule_self_delete(&dir);
+                }
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1152,12 +1350,19 @@ fn main() {
     let uninstall =
         exe_is_uninstaller || args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall"));
 
-    if uninstall {
-        perform_uninstall(silent);
+    if uninstall && silent {
+        let dir = perform_uninstall_steps(false);
+        schedule_self_delete(&dir);
         return;
     }
 
-    if silent {
+    if uninstall {
+        unsafe {
+            START_UNINSTALL_MODE = true;
+        }
+    }
+
+    if !uninstall && silent {
         let mut dir = default_install_dir();
         for a in &args {
             if let Some(rest) = a.strip_prefix("--dir=") {
@@ -1200,10 +1405,16 @@ fn main() {
         let x = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
 
+        let initial_title = if START_UNINSTALL_MODE {
+            if read_saved_lang_ru() { w!("Удаление WinIsland") } else { w!("Uninstall WinIsland") }
+        } else {
+            w!("WinIsland Setup")
+        };
+
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("WinIsland Setup"),
+            initial_title,
             style,
             if x > 0 { x } else { CW_USEDEFAULT },
             if y > 0 { y } else { CW_USEDEFAULT },
