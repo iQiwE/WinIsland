@@ -1,7 +1,6 @@
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
-use image::imageops::FilterType;
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as GsmtcSession,
@@ -9,7 +8,14 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand, WICRect,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 
 const MAX_COVER_BYTES: u64 = 16 * 1024 * 1024;
 const COVER_SIZE_PX: u32 = 96;
@@ -395,14 +401,86 @@ fn read_and_decode_cover(thumb_ref: &IRandomAccessStreamReference) -> Option<Cov
     let mut bytes = vec![0u8; loaded];
     reader.ReadBytes(&mut bytes).ok()?;
 
-    let decoded = image::load_from_memory(&bytes).ok()?;
-    let resized = decoded
-        .resize_to_fill(COVER_SIZE_PX, COVER_SIZE_PX, FilterType::Triangle)
-        .to_rgba8();
+    let decoded = decode_and_scale_wic(&bytes, COVER_SIZE_PX)?;
+    Some(decoded)
+}
 
-    Some(CoverArt {
-        width: resized.width(),
-        height: resized.height(),
-        rgba: resized.into_raw(),
-    })
+/// Декодирует изображение (PNG/JPEG/BMP/WebP) через системный Windows Imaging Component
+/// с центр-кропом и масштабированием до `target_px × target_px` в RGBA8 без крейта `image`.
+fn decode_and_scale_wic(bytes: &[u8], target_px: u32) -> Option<CoverArt> {
+    if bytes.is_empty() || target_px == 0 {
+        return None;
+    }
+
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+
+        let frame = decoder.GetFrame(0).ok()?;
+
+        let mut src_w: u32 = 0;
+        let mut src_h: u32 = 0;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+
+        // Центр-кроп до квадрата (аналог resize_to_fill).
+        let source: IWICBitmapSource = if src_w != src_h {
+            let side = src_w.min(src_h);
+            let rect = WICRect {
+                X: ((src_w - side) / 2) as i32,
+                Y: ((src_h - side) / 2) as i32,
+                Width: side as i32,
+                Height: side as i32,
+            };
+            let clipper = factory.CreateBitmapClipper().ok()?;
+            clipper.Initialize(&frame, &rect).ok()?;
+            clipper.into()
+        } else {
+            frame.into()
+        };
+
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(
+                &source,
+                target_px,
+                target_px,
+                WICBitmapInterpolationModeLinear,
+            )
+            .ok()?;
+
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+
+        let stride = target_px.checked_mul(4)?;
+        let buf_len = stride.checked_mul(target_px)? as usize;
+        let mut rgba = vec![0u8; buf_len];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut rgba)
+            .ok()?;
+
+        Some(CoverArt {
+            width: target_px,
+            height: target_px,
+            rgba,
+        })
+    }
 }

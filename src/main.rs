@@ -1359,12 +1359,13 @@ fn rebuild_app_models(
             .collect();
 
         // Закреплённые приложения всегда сверху, затем активные, затем по имени.
-        all.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.active.cmp(&a.active))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.pid.cmp(&b.pid))
+        all.sort_by_cached_key(|a| {
+            (
+                !a.pinned,
+                !a.active,
+                a.name.to_lowercase(),
+                a.pid,
+            )
         });
 
         let pinned: Vec<AudioAppItem> = all.iter().filter(|a| a.pinned).cloned().collect();
@@ -1409,6 +1410,7 @@ fn apply_media_update(
         CoverUpdate::Keep => {}
         CoverUpdate::Clear => {
             ui.set_has_cover(false);
+            ui.set_cover_art(Image::default());
         }
         CoverUpdate::Set(art) => {
             let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(

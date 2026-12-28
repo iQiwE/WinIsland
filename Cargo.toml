@@ -1,24 +1,21 @@
 [package]
 name = "win-island"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Native Windows Dynamic Island overlay with media controls and per-app audio mixer"
 
 [dependencies]
-slint = { version = "1.19", features = [
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "compat-1-2",
     "unstable-winit-030",
     "raw-window-handle-06",
-    "renderer-software",
 ] }
 raw-window-handle = "0.6"
 tray-icon = "0.28"
 windows-core = "0.58"
-image = { version = "0.25", default-features = false, features = [
-    "png",
-    "jpeg",
-    "bmp",
-    "webp",
-] }
 
 [dependencies.windows]
 version = "0.58"
@@ -31,6 +28,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
