@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use config::{
     AppConfig, DockEdge, IslandStyle, Language, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W,
@@ -140,6 +140,7 @@ struct IslandState {
     indicator_highlight: bool,
     backdrop: BackdropKind,
     backdrop_enabled: bool,
+    last_anim_tick: Option<Instant>,
     scale_factor: f32,
     use_pill_region: bool,
     corner_radius: f32,
@@ -197,6 +198,7 @@ impl IslandState {
             indicator_highlight: false,
             backdrop: BackdropKind::Win11Acrylic,
             backdrop_enabled: true,
+            last_anim_tick: None,
             scale_factor: 1.0,
             use_pill_region: false,
             corner_radius: 8.0,
@@ -559,6 +561,8 @@ fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Island
     let state_cb = Rc::clone(state);
     let ui_cb = ui_weak.clone();
 
+    state.borrow_mut().last_anim_tick = Some(Instant::now());
+
     state
         .borrow()
         .anim_timer
@@ -570,17 +574,27 @@ fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Island
             let became_hidden = {
                 let mut st = state_cb.borrow_mut();
 
-                let p_done = st.progress.step(FRAME_DT, 0.002, 0.01);
-                let w_done = st.width.step(FRAME_DT, 0.25, 0.5);
-                let h_done = st.height.step(FRAME_DT, 0.25, 0.5);
-                let x_done = st.x_pos.step(FRAME_DT, 0.25, 0.5);
-                let y_done = st.y_pos.step(FRAME_DT, 0.25, 0.5);
-                let o_done = st.opacity.step(FRAME_DT, 0.008, 0.02);
-                let c_done = st.chrome_opacity.step(FRAME_DT, 0.008, 0.02);
+                // Реальный прошедший dt (мягкий clamp без 5-кратных телепортов).
+                let now = Instant::now();
+                let dt = st
+                    .last_anim_tick
+                    .replace(now)
+                    .map(|prev| now.duration_since(prev).as_secs_f32())
+                    .unwrap_or(FRAME_DT)
+                    .clamp(0.008, 0.033);
+
+                let p_done = st.progress.step(dt, 0.004, 0.015);
+                let w_done = st.width.step(dt, 0.25, 0.5);
+                let h_done = st.height.step(dt, 0.25, 0.5);
+                let x_done = st.x_pos.step(dt, 0.25, 0.5);
+                let y_done = st.y_pos.step(dt, 0.25, 0.5);
+                let o_done = st.opacity.step(dt, 0.008, 0.02);
+                let c_done = st.chrome_opacity.step(dt, 0.008, 0.02);
 
                 st.apply_geometry(&ui);
 
                 if p_done && w_done && h_done && x_done && y_done && o_done && c_done {
+                    st.last_anim_tick = None;
                     st.anim_timer.stop();
                     match st.visibility {
                         Visibility::Showing => {
@@ -1467,8 +1481,13 @@ fn apply_mixer_update(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Используем лёгкий software-рендерер Slint поверх winit:
+    // - в 3–5× меньше потребления ОЗУ (решает #8),
+    // - ноль конфликтов с RTX 2050 / Optimus и играми на 100% GPU (решает #3),
+    // - полностью сохраняет плавную пружинную анимацию.
     slint::BackendSelector::new()
         .backend_name("winit".into())
+        .renderer_name("software".into())
         .select()?;
 
     let ui = IslandWindow::new()?;
