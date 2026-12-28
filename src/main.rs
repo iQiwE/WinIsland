@@ -415,6 +415,8 @@ impl IslandState {
         ui.set_is_vertical_pill(self.cfg.dock_edge.is_vertical());
         ui.set_dock_edge_idx(self.cfg.dock_edge.to_index());
         ui.set_island_style_idx(self.cfg.style.to_index());
+        ui.set_lite_mode(self.cfg.lite_mode);
+        ui.set_island_visible(self.visibility != Visibility::Hidden);
         ui.set_lang_idx(self.cfg.lang.to_index());
         ui.set_monitor_count(self.monitors.len() as i32);
         ui.set_active_monitor_idx(self.active_monitor.index as i32);
@@ -427,7 +429,8 @@ impl IslandState {
         ui.set_show_mixer(self.cfg.show_mixer);
 
         if let Some(hwnd) = self.hwnd {
-            let want_backdrop = clamped_opacity > 0.02 && clamped_chrome > 0.02;
+            let want_backdrop =
+                !self.cfg.lite_mode && clamped_opacity > 0.02 && clamped_chrome > 0.02;
             if want_backdrop != self.backdrop_enabled {
                 self.backdrop_enabled = want_backdrop;
                 window::set_backdrop_enabled(hwnd, self.backdrop, want_backdrop);
@@ -604,6 +607,7 @@ fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Island
                         Visibility::Hiding => {
                             st.visibility = Visibility::Hidden;
                             st.mixer_poll_timer.stop();
+                            ui.set_island_visible(false);
                             if let Some(hwnd) = st.hwnd {
                                 window::hide_window(hwnd);
                             }
@@ -881,6 +885,23 @@ fn toggle_element(
     if should_animate {
         ensure_spring_running(state, ui_weak);
     }
+}
+
+fn toggle_lite_mode(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let lite = {
+        let mut st = state.borrow_mut();
+        st.cfg.lite_mode = !st.cfg.lite_mode;
+        st.cfg.save();
+        if let Some(ui) = ui_weak.upgrade() {
+            st.apply_geometry(&ui);
+        }
+        st.cfg.lite_mode
+    };
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.set_lite_mode_checked(lite);
+        }
+    });
 }
 
 fn set_language(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, lang: Language) {
@@ -1510,11 +1531,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_locked = loaded_cfg.locked;
     let initial_edge = loaded_cfg.dock_edge;
     let initial_style = loaded_cfg.style;
+    let initial_lite = loaded_cfg.lite_mode;
     let initial_lang = loaded_cfg.lang;
     ui.set_position_locked(initial_locked);
     ui.set_dock_edge_idx(initial_edge.to_index());
     ui.set_is_vertical_pill(initial_edge.is_vertical());
     ui.set_island_style_idx(initial_style.to_index());
+    ui.set_lite_mode(initial_lite);
     ui.set_lang_idx(initial_lang.to_index());
     ui.set_monitor_count(monitors.len() as i32);
     ui.set_active_monitor_idx(active_monitor.index as i32);
@@ -1548,6 +1571,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial_locked,
         initial_edge,
         initial_style,
+        initial_lite,
         initial_lang,
         initial_elements,
         &monitors,
@@ -1571,6 +1595,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
                         {
                             set_island_style(&st, &ui_cb, style);
+                        }
+                    });
+                }
+                TrayAction::ToggleLiteMode => {
+                    let ui_cb = ui_tray.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(st) = UI_HANDLES
+                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                        {
+                            toggle_lite_mode(&st, &ui_cb);
                         }
                     });
                 }

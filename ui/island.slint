@@ -363,6 +363,8 @@ export component IslandWindow inherits Window {
     in property <bool> is-vertical-pill: false;
     in property <int> dock-edge-idx: 0;
     in property <int> island-style-idx: 0;
+    in property <bool> lite-mode: false;
+    in property <bool> island-visible: true;
     in property <int> lang-idx: 0; // 0 = English, 1 = Русский
     in property <int> monitor-count: 1;
     in property <int> active-monitor-idx: 0;
@@ -440,7 +442,9 @@ export component IslandWindow inherits Window {
         width: parent.width;
         height: parent.height;
         border-radius: root.corner-radius;
-        background: rgba(16, 16, 20, 0.72 * root.chrome-opacity);
+        background: root.lite-mode
+            ? rgba(16, 16, 22, 0.90 * root.chrome-opacity)
+            : rgba(16, 16, 20, 0.72 * root.chrome-opacity);
         border-width: 1px;
         border-color: rgba(255, 255, 255, 0.10 * root.chrome-opacity);
         opacity: root.island-opacity;
@@ -516,13 +520,13 @@ export component IslandWindow inherits Window {
                     : Math.max(0px, parent.width - 28px);
                 text: (root.show-player && root.has-media) ? root.track-title : "WinIsland";
                 text-color: #f5f5fa;
-                active: root.show-player && root.is-playing && !root.expanded;
+                active: root.island-visible && root.show-player && root.is-playing && !root.expanded;
             }
 
             if root.show-player: MiniEqualizer {
                 x: parent.width - self.width - 14px;
                 y: (parent.height - self.height) / 2;
-                playing: root.is-playing;
+                playing: root.island-visible && root.is-playing && !root.expanded;
                 opacity: root.chrome-opacity;
             }
         }
@@ -586,7 +590,7 @@ export component IslandWindow inherits Window {
 
                 if root.show-player: MiniEqualizer {
                     x: (parent.width - self.width) / 2;
-                    playing: root.is-playing;
+                    playing: root.island-visible && root.is-playing && !root.expanded;
                 }
             }
         }
@@ -656,7 +660,7 @@ export component IslandWindow inherits Window {
                             font-size: 13.5px;
                             font-weight: 600;
                             text-color: #f5f5fa;
-                            active: root.has-media && root.is-playing && root.expanded;
+                            active: root.island-visible && root.has-media && root.is-playing && root.expanded;
                         }
 
                         Text {

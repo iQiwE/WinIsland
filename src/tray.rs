@@ -26,6 +26,7 @@ pub enum TrayAction {
     ToggleVisibility,
     SetDockEdge(DockEdge),
     SetStyle(IslandStyle),
+    ToggleLiteMode,
     SetLanguage(Language),
     SetMonitor(String),
     ToggleElement(ElementKind),
@@ -42,6 +43,7 @@ pub struct TrayHandles {
     pub style_menu: Submenu,
     pub style_matte: CheckMenuItem,
     pub style_transparent: CheckMenuItem,
+    pub style_lite: CheckMenuItem,
     pub dock_menu: Submenu,
     pub dock_top: CheckMenuItem,
     pub dock_bottom: CheckMenuItem,
@@ -79,6 +81,10 @@ impl TrayHandles {
             .set_checked(style == IslandStyle::Transparent);
     }
 
+    pub fn set_lite_mode_checked(&self, lite: bool) {
+        self.style_lite.set_checked(lite);
+    }
+
     pub fn set_language_checked(&self, lang: Language) {
         self.lang_en.set_checked(lang == Language::En);
         self.lang_ru.set_checked(lang == Language::Ru);
@@ -100,6 +106,7 @@ impl TrayHandles {
                 self.style_menu.set_text("Island Style");
                 self.style_matte.set_text("Matte (Acrylic)");
                 self.style_transparent.set_text("Fully Transparent");
+                self.style_lite.set_text("Lite Mode (No Blur)");
                 self.dock_menu.set_text("Dock Edge");
                 self.dock_top.set_text("Top");
                 self.dock_bottom.set_text("Bottom");
@@ -129,6 +136,7 @@ impl TrayHandles {
                 self.style_menu.set_text("Стиль островка");
                 self.style_matte.set_text("Матовый (Acrylic)");
                 self.style_transparent.set_text("Полностью прозрачный");
+                self.style_lite.set_text("Лайт-режим (без размытия)");
                 self.dock_menu.set_text("Закрепить у края");
                 self.dock_top.set_text("Сверху");
                 self.dock_bottom.set_text("Снизу");
@@ -189,6 +197,7 @@ pub fn init_tray<F>(
     position_locked: bool,
     dock_edge: DockEdge,
     style: IslandStyle,
+    lite_mode: bool,
     lang: Language,
     elements: VisibleElements,
     monitors: &[MonitorBounds],
@@ -220,10 +229,20 @@ where
         style == IslandStyle::Transparent,
         None,
     );
+    let style_lite = CheckMenuItem::new(
+        if en { "Lite Mode (No Blur)" } else { "Лайт-режим (без размытия)" },
+        true,
+        lite_mode,
+        None,
+    );
     style_menu.append(&style_matte).map_err(|e| e.to_string())?;
     style_menu
         .append(&style_transparent)
         .map_err(|e| e.to_string())?;
+    style_menu
+        .append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
+    style_menu.append(&style_lite).map_err(|e| e.to_string())?;
 
     let dock_menu = Submenu::new(if en { "Dock Edge" } else { "Закрепить у края" }, true);
     let dock_top = CheckMenuItem::new(if en { "Top" } else { "Сверху" }, true, dock_edge == DockEdge::Top, None);
@@ -324,6 +343,7 @@ where
     let toggle_id = toggle_item.id().clone();
     let matte_id = style_matte.id().clone();
     let trans_id = style_transparent.id().clone();
+    let lite_id = style_lite.id().clone();
     let top_id = dock_top.id().clone();
     let bottom_id = dock_bottom.id().clone();
     let left_id = dock_left.id().clone();
@@ -368,6 +388,8 @@ where
             on_action(TrayAction::SetStyle(IslandStyle::Matte));
         } else if event.id == trans_id {
             on_action(TrayAction::SetStyle(IslandStyle::Transparent));
+        } else if event.id == lite_id {
+            on_action(TrayAction::ToggleLiteMode);
         } else if event.id == top_id {
             on_action(TrayAction::SetDockEdge(DockEdge::Top));
         } else if event.id == bottom_id {
@@ -400,6 +422,7 @@ where
         style_menu,
         style_matte,
         style_transparent,
+        style_lite,
         dock_menu,
         dock_top,
         dock_bottom,

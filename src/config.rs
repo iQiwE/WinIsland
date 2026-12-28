@@ -130,6 +130,8 @@ pub struct AppConfig {
     pub dock_edge: DockEdge,
     /// Стиль островка: матовый или прозрачный.
     pub style: IslandStyle,
+    /// Лайт-режим: отключает системное размытие DWM Acrylic (для слабых встроек и игр).
+    pub lite_mode: bool,
     /// Язык интерфейса: английский или русский.
     pub lang: Language,
     /// Выбранный монитор (имя устройства Win32, например `\\.\DISPLAY2`). `None` = основной.
@@ -161,6 +163,7 @@ impl Default for AppConfig {
         Self {
             dock_edge: DockEdge::Top,
             style: IslandStyle::Matte,
+            lite_mode: false,
             lang: Language::En,
             monitor_device: None,
             custom_x: None,
@@ -205,6 +208,9 @@ impl AppConfig {
                 }
                 "style" => {
                     cfg.style = IslandStyle::from_str(val);
+                }
+                "lite_mode" => {
+                    cfg.lite_mode = matches!(val, "1" | "true" | "yes");
                 }
                 "lang" => {
                     cfg.lang = Language::from_str(val);
@@ -269,6 +275,10 @@ impl AppConfig {
         let mut out = String::new();
         out.push_str(&format!("dock_edge={}\n", self.dock_edge.as_str()));
         out.push_str(&format!("style={}\n", self.style.as_str()));
+        out.push_str(&format!(
+            "lite_mode={}\n",
+            if self.lite_mode { "true" } else { "false" }
+        ));
         out.push_str(&format!("lang={}\n", self.lang.as_str()));
         if let Some(ref mon) = self.monitor_device {
             out.push_str(&format!("monitor={mon}\n"));

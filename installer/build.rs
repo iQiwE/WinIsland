@@ -77,7 +77,7 @@ fn compile_ico_to_res(ico_path: &Path, res_path: &Path) {
     // Embed standard Windows asInvoker manifest (no UAC elevation required)
     const MANIFEST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.4.0" processorArchitecture="amd64" name="WinIsland.Setup" type="win32"/>
+  <assemblyIdentity version="0.1.5.0" processorArchitecture="amd64" name="WinIsland.Setup" type="win32"/>
   <description>WinIsland Native Installer</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

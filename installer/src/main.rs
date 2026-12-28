@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const APP_NAME: &str = "WinIsland";
-const APP_VERSION: &str = "0.1.4";
+const APP_VERSION: &str = "0.1.5";
 const APP_PUBLISHER: &str = "WinIsland";
 const APP_EXE_NAME: &str = "win-island.exe";
 const UNINSTALL_EXE_NAME: &str = "uninstall.exe";
