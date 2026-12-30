@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
-    SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -37,7 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW,
+    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -117,6 +119,10 @@ where
             & !WS_EX_APPWINDOW.0;
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style as isize);
 
+        // 2. Сабклассинг WM_MOUSEACTIVATE -> MA_NOACTIVATE, WM_NCCALCSIZE -> 0 и глобальный WM_HOTKEY.
+        // Устанавливаем ДО SWP_FRAMECHANGED, чтобы Windows не резервировала место под системный заголовок.
+        let _ = SetWindowSubclass(hwnd, Some(no_activate_subclass), NO_ACTIVATE_SUBCLASS_ID, 0);
+
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -129,9 +135,6 @@ where
 
         // Принудительно удаляем вкладку с панели задач (fix для Win7-оболочек / StartAllBack / RetroBar).
         remove_from_taskbar(hwnd);
-
-        // 2. Сабклассинг WM_MOUSEACTIVATE -> MA_NOACTIVATE и обработка глобального WM_HOTKEY.
-        let _ = SetWindowSubclass(hwnd, Some(no_activate_subclass), NO_ACTIVATE_SUBCLASS_ID, 0);
 
         // 3. Глобальный хоткей Alt + Shift + I для показа/скрытия островка.
         let _ = RegisterHotKey(
@@ -569,6 +572,18 @@ pub fn hide_window(hwnd: HWND) {
     }
 }
 
+/// Принудительно пересчитывает неклиентскую область и перерисовывает кадр окна.
+pub fn force_frame_redraw(hwnd: HWND) {
+    unsafe {
+        let _ = RedrawWindow(
+            hwnd,
+            None,
+            None,
+            RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+        );
+    }
+}
+
 /// Показывает окно без захвата фокуса у игр и полноэкранных приложений.
 pub fn show_window_no_activate(hwnd: HWND) {
     unsafe {
@@ -754,6 +769,12 @@ unsafe extern "system" fn no_activate_subclass(
     _dw_ref_data: usize,
 ) -> LRESULT {
     match umsg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                return LRESULT(0);
+            }
+            DefSubclassProc(hwnd, umsg, wparam, lparam)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_TOGGLE_ID {

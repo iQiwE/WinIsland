@@ -2213,6 +2213,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut start_hidden = false;
         if let Ok(winit_win) = ui.window().winit_window().await {
             if let Some(hwnd) = window::hwnd_from_winit(&winit_win) {
+                // Скрываем окно на время снятия системной рамки и настройки DWM,
+                // чтобы не мигал стандартный заголовок "WinIsland" при первом запуске.
+                window::hide_window(hwnd);
+
                 let ui_hotkey = ui_init.clone();
                 let backdrop = window::configure_island_window(hwnd, move || {
                     let ui_cb = ui_hotkey.clone();
@@ -2275,6 +2279,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         st.visibility = Visibility::Showing;
                         st.update_targets();
                         st.apply_geometry(&ui);
+                        window::force_frame_redraw(hwnd);
+                        winit_win.request_redraw();
                         window::show_window_no_activate(hwnd);
                     } else {
                         st.visibility = Visibility::Hidden;
