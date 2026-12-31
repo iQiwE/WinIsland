@@ -1,22 +1,25 @@
 <div align="center">
 
-<img src="assets/icon-preview.png" alt="WinIsland" width="112" />
+<img src="assets/icon-preview.png" alt="WinIsland" width="108" />
 
 # WinIsland
 
-**A native Dynamic Island for Windows 10 & 11 — zero WebView, Electron, or Tauri.**
+**A native, gaming-ready Dynamic Island for Windows 10 & 11.**
 
-An ultra-lightweight desktop overlay built with **Rust + Slint + windows-rs**, featuring spring physics, native DWM Acrylic blur (plus optional Lite Mode), event-driven media controls (GSMTC), a live per-app Core Audio mixer, microphone mute, multi-monitor support, one-click auto-updates, and instant **English / Russian** switching.
+Built with **Rust + Slint + windows-rs** — zero WebView, Electron, or Tauri.  
+Live media controls, per-app Core Audio mixer, real-time **CPU / RAM / GPU / FPS** HUD via ETW, Gaming Mode, customizable global hotkeys, and a sleek dark **Settings** window.
+
+<br />
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?style=flat-square&logo=windows)](https://github.com/iQiwE/WinIsland/releases/latest)
-[![Rust](https://img.shields.io/badge/Rust-100%25%20Native-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-Native-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-Slint%201.19-2379F4?style=flat-square)](https://slint.dev/)
 [![Release](https://img.shields.io/github/v/release/iQiwE/WinIsland?style=flat-square&color=6CE5A5)](https://github.com/iQiwE/WinIsland/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-6CE5A5?style=flat-square)](LICENSE)
 
 <br />
 
-### [**⬇ Download WinIsland-Setup.exe**](https://github.com/iQiwE/WinIsland/releases/latest/download/WinIsland-Setup.exe) &nbsp;·&nbsp; [All Releases](https://github.com/iQiwE/WinIsland/releases)
+### [**⬇ Download WinIsland-Setup.exe**](https://github.com/iQiwE/WinIsland/releases/latest/download/WinIsland-Setup.exe) &nbsp;·&nbsp; [Releases](https://github.com/iQiwE/WinIsland/releases)
 
 <br />
 
@@ -26,87 +29,82 @@ An ultra-lightweight desktop overlay built with **Rust + Slint + windows-rs**, f
 
 ---
 
-## Why WinIsland?
+## Highlights
 
-- **Zero WebView / Electron / Tauri** — compiles into a single native binary (`~7 MB`) using Slint's lightweight software renderer: **`~4–5 MB` Private RAM**, **0% idle CPU**, and **0% GPU load**.
-- **Never steals focus from games** — uses `WS_EX_NOACTIVATE` and `WM_MOUSEACTIVATE => MA_NOACTIVATE` so clicking controls or sliders never minimizes or interrupts fullscreen games and apps.
-- **Fully event-driven** — reacts instantly to Windows WinRT GSMTC and Core Audio WASAPI notifications without heavy background polling.
-- **Native cover art decoding** — decodes and scales album art (`PNG`/`JPEG`/`BMP`/`WebP`) directly via Windows Imaging Component (WIC) without large intermediate buffers.
-- **Bilingual out of the box** — starts in **English** with an instant **EN | RU** toggle in both the installer and the system tray menu.
+| | |
+|---|---|
+| **Zero Bloat** | Single native binary compiled with Rust + Slint software renderer — no browser engine, no Electron, no Tauri. |
+| **Game-Safe Overlay** | Uses `WS_EX_NOACTIVATE` and `MA_NOACTIVATE` so clicks and sliders never minimize or steal focus from fullscreen games. |
+| **Native ETW FPS & Telemetry** | Reads live FPS via **ETW** (`DXGI` / `D3D9` `Present::Start`) — no DLL injection, anti-cheat friendly — with `RTSS` fallback. |
+| **Bilingual Out of the Box** | Starts in **English** with an instant **EN \| RU** switch in both the installer and **Settings**. |
+
+---
+
+## Screenshots
+
+<div align="center">
+
+| Expanded Panel (Media, Device Switcher, Volume, Mic & Mixer) | Performance HUD (CPU / RAM / GPU / FPS) |
+| :---: | :---: |
+| <img src="assets/expanded.png" alt="Expanded WinIsland panel" width="320" /> | <img src="assets/hud.png" alt="Performance HUD" width="320" /> |
+
+</div>
 
 ---
 
 ## Features
 
-### Media & Visuals
-- **Island Styles** — switch directly inside the expanded panel or from the system tray:
-  - **Matte (Acrylic):** frosted dark translucent glass with native Windows 11 Acrylic (`DWMSBT_TRANSIENTWINDOW` + `DWMWCP_ROUND`) and automatic Windows 10 fallback.
-  - **Fully Transparent:** collapses to floating track title text only — smoothly restores glass on hover or expand.
-  - **Lite Mode (No Blur):** disables DWM Acrylic blur for maximum lightness.
-- **Collapsed Pill:** mini cover art, seamless scrolling marquee title, and animated mini equalizer (pauses when idle or hidden).
-- **Expanded Player:** full cover art, track title, artist, and `Prev / Play-Pause / Next` controls.
-- **Smart Auto-Hide & Edge Indicator:**
-  - Smoothly hides when idle so browser tabs stay 100% clickable.
-  - Stays visible while media or any audio app is playing.
-  - Click-through mint edge bar marks where the island sits (and highlights briefly after installation).
+### Gaming & Performance HUD
+- **2×2 Telemetry Bar** above the output device switcher (toggle in **Settings → Visible Elements → Performance HUD**):
+  - **CPU %** (`GetSystemTimes`) & **RAM %** (`GlobalMemoryStatusEx`)
+  - **GPU %** (native Windows PDH `engtype_3D` — works on Intel, NVIDIA & AMD)
+  - **FPS** (real-time **ETW** `DXGI` / `D3D9` session, automatic fallback to `RTSSSharedMemoryV2`)
+- **Zero-Idle Telemetry** — both PDH and ETW sessions automatically shut down when the HUD is turned off or the island is hidden.
+- **Gaming Mode (Auto)** — detects fullscreen apps/games, automatically disables DWM Acrylic blur without overwriting your saved Lite Mode preference, and displays a subtle **`GAME`** badge.
 
-### Live Audio Mixer & Microphone
-- **Output Device Switcher:** switch active playback devices (speakers, headphones, HDMI, Bluetooth) on the fly.
-- **Master Volume & Mute:** system-wide slider synced with hardware volume keys.
-- **Microphone Control:** dedicated mic volume slider and mute toggle synced with Windows & Discord.
-- **Dynamic Per-App Mixer:** live session list with diff-based updates so dragging sliders never jitters or resets.
-- **Pin Multiple Apps:** click `★` next to favorite apps to keep them pinned even when the mixer dropdown is collapsed.
-- **Visible Elements:** toggle individual UI sections (player, device picker, master volume, microphone, mixer) from the tray menu.
+### Media, Styles & Idle Pill
+- **Island Styles** — switch between **Matte (Acrylic)**, **Fully Transparent (Clear)**, and **Lite Mode (No Blur)**.
+- **Expanded Player** — album art decoded natively via **WIC** (`PNG`/`JPEG`/`BMP`/`WebP`), track title, artist, and `Prev / Play-Pause / Next` controls.
+- **Playful Idle Pill** — when no media is active, displays a rotating symbol emoticon (`#_#`, `$_$`, `@_@`, `o_O`, `~_~`, `>_<`, `T_T`, etc.) that changes every time the island collapses or playback stops.
+- **Smart Auto-Hide & Edge Sensor** — smoothly hides when idle so browser tabs stay clickable; stays visible while audio plays.
 
-### Multi-Monitor, Docking & Resize
-- **Extended Multi-Monitor Support:** switch screens via the tray submenu or simply drag the island across monitors.
-- **4-Edge Auto-Snap Docking:** drag to **Top, Bottom, Left, or Right** — on vertical edges it morphs into a vertical pill.
-- **Custom Resize:** grab the bottom-right corner to adjust width (`320–640 px`) and height.
-- **Position Lock & Persistence:** all settings save to `%APPDATA%\WinIsland\config.ini`.
+### Live Audio Mixer & Push-to-Mute
+- **Output Device Switcher** — instant switching between speakers, headphones, HDMI, and Bluetooth devices.
+- **Master Volume & Microphone** — real-time sliders and mute toggles synced with Windows & Discord.
+- **Push-to-Mute & Mic Indicator** — global **Mic Mute** hotkey (`Alt+Shift+M` by default) plus a red **mic-off** icon in the collapsed pill (always visible even in **Clear** mode) and a subtle green dot when live.
+- **Dynamic Per-App Mixer** — diff-based session updates with no slider jitter; pin favorite apps (`★`) to keep them on top.
 
-### Auto-Updater
-- Silently checks GitHub Releases 4 seconds after launch and every 6 hours.
-- When an update is available, an orange dot appears on the tray icon and clicking **`Update to vX.Y.Z ●`** downloads and installs it in place.
+### Settings Window & Custom Hotkeys
+- **Minimal System Tray** — streamlined to **Show / Hide**, **Lock Position & Size**, **Settings...**, **Check for Updates**, and **Quit**.
+- **Dedicated Dark Settings Window** — scrollable, created lazily only when opened, with **EN | RU** switching and all configuration in one place.
+- **Custom Global Hotkeys** — click to record any combo (`Ctrl`/`Alt`/`Shift` + key, or `F1–F12`) for **Show / Hide Island** and **Mic Mute**. Saved to `%APPDATA%\WinIsland\config.ini` and re-registered immediately.
 
----
-
-## Quick Install
-
-1. Download **[WinIsland-Setup.exe](https://github.com/iQiwE/WinIsland/releases/latest/download/WinIsland-Setup.exe)** (`~4.3 MB`).
-2. Run the installer — choose **EN / RU**, pick any install folder (no admin rights required), and optionally enable shortcuts or autostart.
-3. Click **Install** — WinIsland launches immediately.
+### Multi-Monitor, Docking & Auto-Updates
+- **4-Edge Auto-Snap Docking** — drag to **Top, Bottom, Left, or Right** (vertical edges morph into a vertical pill).
+- **Extended Multi-Monitor Support** — drag across monitors or switch displays directly inside **Settings**.
+- **One-Click Auto-Updater** — checks GitHub Releases automatically, displays an orange dot on the tray icon when an update is ready, and updates in place.
 
 ---
 
-## Controls & Hotkeys
+## Controls & Default Hotkeys
 
 | Action | Shortcut / Gesture |
 | --- | --- |
-| Show / Hide island | `Alt + Shift + I` |
-| Move & snap to any edge or monitor | Drag the pill or top handle bar |
+| Show / Hide island | `Alt + Shift + I` *(customizable in Settings)* |
+| Toggle Microphone Mute | `Alt + Shift + M` *(customizable in Settings)* |
+| Move & snap to edge or monitor | Drag the pill or top handle bar |
 | Resize width & height | Drag the bottom-right corner |
 | Summon auto-hidden island | Hover the 3 px edge sensor |
 
 ---
 
-## Project Structure
+## Quick Install
 
-```text
-WinIsland/
-├── ui/
-│   └── island.slint       # UI layout, icons, sliders, EN/RU localization
-├── src/
-│   ├── main.rs            # Event loop, spring physics, auto-hide, multi-monitor drag
-│   ├── window.rs          # Win32 overlay window, DWM Acrylic, edge indicator
-│   ├── media.rs           # Event-driven WinRT GSMTC & WIC cover art decoding
-│   ├── mixer.rs           # Event-driven Core Audio (outputs, mic, per-app sessions)
-│   ├── config.rs          # Config persistence (%APPDATA%\WinIsland\config.ini)
-│   ├── tray.rs            # System tray icon & live localized menu
-│   ├── updater.rs         # GitHub Releases update checker & in-place updater
-│   └── autostart.rs       # Windows startup registration
-├── installer/             # Native Win32 installer & uninstaller
-└── Cargo.toml
-```
+1. Download **[WinIsland-Setup.exe](https://github.com/iQiwE/WinIsland/releases/latest/download/WinIsland-Setup.exe)** (`~4.5 MB`).
+2. Run the installer — pick **EN / RU** and choose any install folder.
+3. Click **Install** — WinIsland launches immediately.
+
+> **Admin & Autostart:** `win-island.exe` runs elevated so built-in ETW FPS tracing works automatically. Enable **Start with Windows (Admin)** in **Settings** to launch via Windows Task Scheduler at login without a UAC prompt.
 
 ---
 
