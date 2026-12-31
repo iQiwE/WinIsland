@@ -4,6 +4,7 @@ mod autostart;
 mod config;
 mod media;
 mod mixer;
+mod sysmon;
 mod tray;
 mod updater;
 mod window;
@@ -15,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use config::{
-    AppConfig, DockEdge, IslandStyle, Language, DEFAULT_EXPANDED_W, MAX_EXPANDED_W, MIN_EXPANDED_W,
-    MIN_EXTRA_H,
+    AppConfig, DockEdge, Hotkey, IslandStyle, Language, DEFAULT_EXPANDED_W, MAX_EXPANDED_W,
+    MIN_EXPANDED_W, MIN_EXTRA_H,
 };
 use media::{CoverUpdate, MediaController, MediaUpdate};
 use mixer::{AppSessionSnapshot, MixerController, MixerSnapshot};
@@ -64,8 +65,27 @@ const FRAME_DT: f32 = 1.0 / 60.0;
 
 const COLLAPSE_GRACE_MS: u64 = 280;
 const PAUSE_HIDE_DELAY_MS: u64 = 1800;
+const IDLE_FACES: &[&str] = &[
+    "#_#", "$_$", "@_@", "*_*", "-_-", "^_^", "o_O", "x_x", "~_~", ">_<", "0_0", "=_=", "._.",
+    "T_T", "U_U", "O_O", "+_+", "%_%",
+];
+
+fn next_idle_face_idx(prev: usize) -> usize {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(1);
+    let len = IDLE_FACES.len();
+    let candidate = nanos % len;
+    if candidate == prev {
+        (candidate + 1) % len
+    } else {
+        candidate
+    }
+}
 const INDICATOR_HIGHLIGHT_MS: u64 = 5000;
 const MIXER_POLL_MS: u64 = 1000;
+const PERF_HUD_POLL_MS: u64 = 2000;
 const EDGE_SENSOR_MS: u64 = 120;
 const EDGE_HALF_SPAN_LOGICAL: f32 = 110.0;
 const EDGE_THICKNESS_PX: i32 = 3;
@@ -153,6 +173,8 @@ struct IslandState {
     is_playing: bool,
     has_active_audio: bool,
     app_in_foreground: bool,
+    fullscreen_active: bool,
+    idle_face_idx: usize,
     expanded: bool,
     pinned: bool,
     hovered: bool,
@@ -182,10 +204,12 @@ struct IslandState {
     collapse_timer: Timer,
     pause_hide_timer: Timer,
     mixer_poll_timer: Timer,
+    perf_hud_timer: Timer,
     edge_sensor_timer: Timer,
     indicator_timer: Timer,
     update_init_timer: Timer,
     update_poll_timer: Timer,
+    sysmon: sysmon::SysMonitor,
     update_reset_timer: Timer,
 }
 
@@ -211,6 +235,8 @@ impl IslandState {
             is_playing: false,
             has_active_audio: false,
             app_in_foreground: false,
+            fullscreen_active: false,
+            idle_face_idx: next_idle_face_idx(usize::MAX),
             expanded: false,
             pinned: false,
             hovered: false,
@@ -240,10 +266,12 @@ impl IslandState {
             collapse_timer: Timer::default(),
             pause_hide_timer: Timer::default(),
             mixer_poll_timer: Timer::default(),
+            perf_hud_timer: Timer::default(),
             edge_sensor_timer: Timer::default(),
             indicator_timer: Timer::default(),
             update_init_timer: Timer::default(),
             update_poll_timer: Timer::default(),
+            sysmon: sysmon::SysMonitor::new(),
             update_reset_timer: Timer::default(),
         }
     }
@@ -264,11 +292,15 @@ impl IslandState {
             master_volume: self.cfg.show_master_volume,
             mic: self.cfg.show_mic,
             mixer: self.cfg.show_mixer,
+            perf_hud: self.cfg.show_perf_hud,
         }
     }
 
     fn target_expanded_h(&self) -> f32 {
         let mut h = 92.0; // style/monitor row + mixer/dock header + paddings
+        if self.cfg.show_perf_hud {
+            h += 52.0;
+        }
         if self.cfg.show_player {
             h += 70.0; // cover/title/controls + divider
         }
@@ -415,7 +447,10 @@ impl IslandState {
         ui.set_is_vertical_pill(self.cfg.dock_edge.is_vertical());
         ui.set_dock_edge_idx(self.cfg.dock_edge.to_index());
         ui.set_island_style_idx(self.cfg.style.to_index());
-        ui.set_lite_mode(self.cfg.lite_mode);
+        let gaming_active = self.cfg.gaming_mode && self.fullscreen_active;
+        let effective_lite = self.cfg.lite_mode || gaming_active;
+        ui.set_lite_mode(effective_lite);
+        ui.set_gaming_active(gaming_active);
         ui.set_island_visible(self.visibility != Visibility::Hidden);
         ui.set_lang_idx(self.cfg.lang.to_index());
         ui.set_monitor_count(self.monitors.len() as i32);
@@ -427,10 +462,11 @@ impl IslandState {
         ui.set_show_master_volume(self.cfg.show_master_volume);
         ui.set_show_mic(self.cfg.show_mic);
         ui.set_show_mixer(self.cfg.show_mixer);
+        ui.set_show_perf_hud(self.cfg.show_perf_hud);
 
         if let Some(hwnd) = self.hwnd {
             let want_backdrop =
-                !self.cfg.lite_mode && clamped_opacity > 0.02 && clamped_chrome > 0.02;
+                !effective_lite && clamped_opacity > 0.02 && clamped_chrome > 0.02;
             if want_backdrop != self.backdrop_enabled {
                 self.backdrop_enabled = want_backdrop;
                 window::set_backdrop_enabled(hwnd, self.backdrop, want_backdrop);
@@ -607,6 +643,7 @@ fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Island
                         Visibility::Hiding => {
                             st.visibility = Visibility::Hidden;
                             st.mixer_poll_timer.stop();
+                            st.perf_hud_timer.stop();
                             ui.set_island_visible(false);
                             if let Some(hwnd) = st.hwnd {
                                 window::hide_window(hwnd);
@@ -627,26 +664,72 @@ fn ensure_spring_running(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<Island
         });
 }
 
+fn sync_perf_hud_timer(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let should_poll = {
+        let st = state.borrow();
+        st.cfg.show_perf_hud
+            && matches!(st.visibility, Visibility::Visible | Visibility::Showing)
+    };
+    if should_poll {
+        // Immediate sample so UI doesn't wait for the first 2s tick.
+        if let Some(ui) = ui_weak.upgrade() {
+            let snap = state.borrow_mut().sysmon.sample();
+            ui.set_cpu_percent(snap.cpu_pct as i32);
+            ui.set_ram_percent(snap.ram_pct as i32);
+            ui.set_gpu_percent(snap.gpu_pct as i32);
+            ui.set_fps_value(snap.fps.map(|f| f as i32).unwrap_or(-1));
+        }
+        let st_cb = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        state.borrow().perf_hud_timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(PERF_HUD_POLL_MS),
+            move || {
+                if let Some(ui) = ui_cb.upgrade() {
+                    let snap = st_cb.borrow_mut().sysmon.sample();
+                    ui.set_cpu_percent(snap.cpu_pct as i32);
+                    ui.set_ram_percent(snap.ram_pct as i32);
+                    ui.set_gpu_percent(snap.gpu_pct as i32);
+                    ui.set_fps_value(snap.fps.map(|f| f as i32).unwrap_or(-1));
+                }
+            },
+        );
+    } else {
+        let mut st = state.borrow_mut();
+        st.perf_hud_timer.stop();
+        st.sysmon.release_gpu();
+    }
+}
+
 fn refresh_foreground_state(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
-    let changed = {
+    let (changed, gaming_changed) = {
         let mut st = state.borrow_mut();
         let Some(hwnd) = st.hwnd else {
             return;
         };
         let active = window::is_foreground_app_active(hwnd);
-        if st.app_in_foreground == active {
+        let fs = window::is_fullscreen_app_active(hwnd);
+        let fg_changed = st.app_in_foreground != active;
+        let fs_changed = st.fullscreen_active != fs;
+        if !fg_changed && !fs_changed {
             return;
         }
         st.app_in_foreground = active;
-        if matches!(st.visibility, Visibility::Visible | Visibility::Showing) {
+        st.fullscreen_active = fs;
+        if fs_changed && st.cfg.gaming_mode {
+            if let Some(ui) = ui_weak.upgrade() {
+                st.apply_geometry(&ui);
+            }
+        }
+        if fg_changed && matches!(st.visibility, Visibility::Visible | Visibility::Showing) {
             st.update_targets();
-            true
+            (true, fs_changed)
         } else {
-            false
+            (false, fs_changed)
         }
     };
 
-    if changed {
+    if changed || (gaming_changed && state.borrow().cfg.gaming_mode) {
         ensure_spring_running(state, ui_weak);
     }
 }
@@ -701,6 +784,7 @@ fn reveal_island(
     }
 
     sync_mixer_poll_timer(state);
+    sync_perf_hud_timer(state, ui_weak);
     ensure_spring_running(state, ui_weak);
 }
 
@@ -799,12 +883,14 @@ fn set_expanded(
         st.expanded = expanded;
         if !expanded {
             st.device_menu_open = false;
+            st.idle_face_idx = next_idle_face_idx(st.idle_face_idx);
         }
         st.update_targets();
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_expanded(expanded);
             if !expanded {
                 ui.set_device_menu_open(false);
+                ui.set_idle_face(IDLE_FACES[st.idle_face_idx].into());
             }
         }
         true
@@ -866,6 +952,7 @@ fn toggle_element(
             ElementKind::MasterVolume => st.cfg.show_master_volume = !st.cfg.show_master_volume,
             ElementKind::Mic => st.cfg.show_mic = !st.cfg.show_mic,
             ElementKind::Mixer => st.cfg.show_mixer = !st.cfg.show_mixer,
+            ElementKind::PerfHud => st.cfg.show_perf_hud = !st.cfg.show_perf_hud,
         }
         st.cfg.save();
         st.update_targets();
@@ -877,48 +964,62 @@ fn toggle_element(
             matches!(st.visibility, Visibility::Visible | Visibility::Showing),
         )
     };
-    UI_HANDLES.with(|cell| {
-        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.set_elements_checked(el);
-        }
-    });
+    let _ = el;
+    if kind == ElementKind::PerfHud {
+        sync_perf_hud_timer(state, ui_weak);
+    }
+    sync_settings_ui(state);
     if should_animate {
         ensure_spring_running(state, ui_weak);
     }
 }
 
+fn toggle_gaming_mode(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    {
+        let mut st = state.borrow_mut();
+        st.cfg.gaming_mode = !st.cfg.gaming_mode;
+        if let Some(hwnd) = st.hwnd {
+            st.fullscreen_active = window::is_fullscreen_app_active(hwnd);
+        }
+        st.cfg.save();
+        if let Some(ui) = ui_weak.upgrade() {
+            st.apply_geometry(&ui);
+        }
+    }
+    sync_settings_ui(state);
+}
+
 fn toggle_lite_mode(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
-    let lite = {
+    {
         let mut st = state.borrow_mut();
         st.cfg.lite_mode = !st.cfg.lite_mode;
         st.cfg.save();
         if let Some(ui) = ui_weak.upgrade() {
             st.apply_geometry(&ui);
         }
-        st.cfg.lite_mode
-    };
-    UI_HANDLES.with(|cell| {
-        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.set_lite_mode_checked(lite);
-        }
-    });
+    }
+    sync_settings_ui(state);
 }
 
 fn set_language(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, lang: Language) {
-    let avail_ver = {
+    let (avail_ver, toggle_hk) = {
         let mut st = state.borrow_mut();
         st.cfg.lang = lang;
         st.cfg.save();
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_lang_idx(lang.to_index());
         }
-        st.available_update.as_ref().map(|u| u.version.clone())
+        (
+            st.available_update.as_ref().map(|u| u.version.clone()),
+            st.cfg.hotkey_toggle.format(),
+        )
     };
     UI_HANDLES.with(|cell| {
         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.apply_language(lang, avail_ver.as_deref());
+            tray.apply_language(lang, &toggle_hk, avail_ver.as_deref());
         }
     });
+    sync_settings_ui(state);
 }
 
 fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
@@ -961,7 +1062,7 @@ fn trigger_update_check(state: &Rc<RefCell<IslandState>>, manual: bool) {
                     state_rc.borrow_mut().available_update = Some(info);
                     UI_HANDLES.with(|cell| {
                         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                            tray.set_update_available(&ver, cur_lang);
+                            tray.set_update_available(cur_lang, &ver);
                         }
                     });
                 }
@@ -1102,11 +1203,7 @@ fn set_island_style(
         matches!(st.visibility, Visibility::Visible | Visibility::Showing)
     };
 
-    UI_HANDLES.with(|cell| {
-        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.set_style_checked(style);
-        }
-    });
+    sync_settings_ui(state);
 
     if should_animate {
         ensure_spring_running(state, ui_weak);
@@ -1157,11 +1254,8 @@ fn set_monitor_by_device(
         ui.set_monitor_count(count as i32);
         ui.set_active_monitor_idx(active_idx as i32);
     }
-    UI_HANDLES.with(|cell| {
-        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.set_monitor_checked(&active_dev);
-        }
-    });
+    let _ = active_dev;
+    sync_settings_ui(state);
 
     flash_indicator(state, 2200);
     if was_hidden {
@@ -1200,11 +1294,7 @@ fn set_dock_edge(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>,
         st.visibility == Visibility::Hidden
     };
 
-    UI_HANDLES.with(|cell| {
-        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.set_dock_edge_checked(edge);
-        }
-    });
+    sync_settings_ui(state);
 
     if was_hidden {
         start_edge_sensor(state, ui_weak);
@@ -1232,6 +1322,7 @@ fn set_position_locked(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWi
             tray.lock_item.set_checked(locked);
         }
     });
+    sync_settings_ui(state);
 }
 
 fn reset_layout(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
@@ -1254,14 +1345,13 @@ fn reset_layout(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) 
         }
         st.active_monitor.device_name.clone()
     };
+    let _ = primary_dev;
     UI_HANDLES.with(|cell| {
         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
             tray.lock_item.set_checked(false);
-            tray.set_dock_edge_checked(DockEdge::Top);
-            tray.set_style_checked(IslandStyle::Matte);
-            tray.set_monitor_checked(&primary_dev);
         }
     });
+    sync_settings_ui(state);
     reveal_island(state, ui_weak, true, true);
     flash_indicator(state, 2200);
 }
@@ -1425,6 +1515,10 @@ fn apply_media_update(
 
     let (became_playing, should_schedule_hide) = {
         let mut st = state.borrow_mut();
+        if !update.has_media {
+            st.idle_face_idx = next_idle_face_idx(st.idle_face_idx);
+            ui.set_idle_face(IDLE_FACES[st.idle_face_idx].into());
+        }
         st.is_playing = update.is_playing;
         if update.is_playing {
             st.pause_hide_timer.stop();
@@ -1551,102 +1645,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         master_volume: loaded_cfg.show_master_volume,
         mic: loaded_cfg.show_mic,
         mixer: loaded_cfg.show_mixer,
+        perf_hud: loaded_cfg.show_perf_hud,
     };
     ui.set_show_player(initial_elements.player);
     ui.set_show_device_picker(initial_elements.device_picker);
     ui.set_show_master_volume(initial_elements.master_volume);
     ui.set_show_mic(initial_elements.mic);
     ui.set_show_mixer(initial_elements.mixer);
+    ui.set_show_perf_hud(initial_elements.perf_hud);
 
-    let active_mon_dev = active_monitor.device_name.clone();
     let state = Rc::new(RefCell::new(IslandState::new(
         loaded_cfg,
         monitors.clone(),
         active_monitor,
     )));
 
-    // --- Системный трей ---
-    let initial_autostart = autostart::is_enabled();
+    let initial_face_idx = state.borrow().idle_face_idx;
+    ui.set_idle_face(IDLE_FACES[initial_face_idx].into());
+
+    // --- Системный трей (минималистичный; все настройки вынесены в окно Settings) ---
+    let initial_toggle_hk = state.borrow().cfg.hotkey_toggle.format();
     let ui_tray = ui_weak.clone();
     let tray_handles = tray::init_tray(
-        initial_autostart,
         initial_locked,
-        initial_edge,
-        initial_style,
-        initial_lite,
         initial_lang,
-        initial_elements,
-        &monitors,
-        &active_mon_dev,
-        move |action| {
-            match action {
-                TrayAction::ToggleVisibility => {
-                    let ui_cb = ui_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            toggle_manual_visibility(&st, &ui_cb);
-                        }
-                    });
-                }
-                TrayAction::SetStyle(style) => {
-                    let ui_cb = ui_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            set_island_style(&st, &ui_cb, style);
-                        }
-                    });
-                }
-                TrayAction::ToggleLiteMode => {
-                    let ui_cb = ui_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            toggle_lite_mode(&st, &ui_cb);
-                        }
-                    });
-                }
-                TrayAction::SetLanguage(lang) => {
-                    let ui_cb = ui_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            set_language(&st, &ui_cb, lang);
-                        }
-                    });
-                }
-                TrayAction::ToggleElement(kind) => {
-                    let ui_cb = ui_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            toggle_element(&st, &ui_cb, kind);
-                        }
-                    });
-                }
-                TrayAction::SetMonitor(dev) => {
-                    let ui_cb = ui_tray.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            set_monitor_by_device(&st, &ui_cb, &dev);
-                        }
-                    });
-                }
-                TrayAction::SetDockEdge(edge) => {
+        &initial_toggle_hk,
+        move |action| match action {
+            TrayAction::ToggleVisibility => {
                 let ui_cb = ui_tray.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(st) =
                         UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
                     {
-                        set_dock_edge(&st, &ui_cb, edge);
+                        toggle_manual_visibility(&st, &ui_cb);
                     }
                 });
             }
@@ -1661,26 +1692,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            TrayAction::ResetLayout => {
+            TrayAction::OpenSettings => {
                 let ui_cb = ui_tray.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(st) =
                         UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
                     {
-                        reset_layout(&st, &ui_cb);
+                        open_settings_window(&st, &ui_cb);
                     }
-                });
-            }
-            TrayAction::ToggleAutostart => {
-                let next = !autostart::is_enabled();
-                let _ = autostart::set_enabled(next);
-                let actual = autostart::is_enabled();
-                let _ = slint::invoke_from_event_loop(move || {
-                    UI_HANDLES.with(|cell| {
-                        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                            tray.autostart_item.set_checked(actual);
-                        }
-                    });
                 });
             }
             TrayAction::CheckOrInstallUpdate => {
@@ -1697,8 +1716,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = slint::quit_event_loop();
                 });
             }
-        }
-    })
+        },
+    )
     .ok();
 
     // --- Event-driven GSMTC медиаконтроллер ---
@@ -2002,16 +2021,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop(s);
 
             if switched_edge.is_some() || switched_monitor.is_some() {
-                UI_HANDLES.with(|cell| {
-                    if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                        if let Some(edge) = switched_edge {
-                            tray.set_dock_edge_checked(edge);
-                        }
-                        if let Some(ref dev) = switched_monitor {
-                            tray.set_monitor_checked(dev);
-                        }
-                    }
-                });
+                sync_settings_ui(&st);
             }
         });
     }
@@ -2064,12 +2074,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (moved, s.expanded, s.cfg.locked, edge_to_sync)
             };
 
-            if let Some(edge) = snapped_edge {
-                UI_HANDLES.with(|cell| {
-                    if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-                        tray.set_dock_edge_checked(edge);
-                    }
-                });
+            if snapped_edge.is_some() {
+                sync_settings_ui(&st);
             }
 
             if !was_moved && !is_expanded {
@@ -2204,6 +2210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_init = Rc::clone(&state);
     let fg_hooks_cell = Rc::new(RefCell::new(Vec::new()));
     let fg_hooks_init = Rc::clone(&fg_hooks_cell);
+    let mixer_hotkey = Arc::clone(&mixer_ctrl);
 
     slint::spawn_local(async move {
         let Some(ui) = ui_init.upgrade() else {
@@ -2217,17 +2224,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // чтобы не мигал стандартный заголовок "WinIsland" при первом запуске.
                 window::hide_window(hwnd);
 
+                let (init_toggle_hk, init_mic_hk) = {
+                    let st = state_init.borrow();
+                    (st.cfg.hotkey_toggle, st.cfg.hotkey_mic_mute)
+                };
                 let ui_hotkey = ui_init.clone();
-                let backdrop = window::configure_island_window(hwnd, move || {
-                    let ui_cb = ui_hotkey.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(st) = UI_HANDLES
-                            .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
-                        {
-                            toggle_manual_visibility(&st, &ui_cb);
-                        }
-                    });
-                });
+                let mx_hotkey = Arc::clone(&mixer_hotkey);
+                let backdrop = window::configure_island_window(
+                    hwnd,
+                    init_toggle_hk,
+                    init_mic_hk,
+                    move || {
+                        let ui_cb = ui_hotkey.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(st) = UI_HANDLES
+                                .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                            {
+                                toggle_manual_visibility(&st, &ui_cb);
+                            }
+                        });
+                    },
+                    move || {
+                        mx_hotkey.toggle_mic_mute();
+                    },
+                );
 
                 let ui_fg = ui_init.clone();
                 let hooks = window::install_foreground_hooks(move || {
@@ -2300,6 +2320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if start_hidden {
             start_edge_sensor(&state_init, &ui_init);
         } else {
+            sync_perf_hud_timer(&state_init, &ui_init);
             ensure_spring_running(&state_init, &ui_init);
         }
 
@@ -2407,8 +2428,298 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     slint::run_event_loop_until_quit()?;
 
     window::remove_foreground_hooks(&fg_hooks_cell.borrow());
+    SETTINGS_WINDOW.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     UI_HANDLES.with(|cell| {
         *cell.borrow_mut() = None;
     });
     Ok(())
+}
+
+thread_local! {
+    static SETTINGS_WINDOW: RefCell<Option<SettingsWindow>> = const { RefCell::new(None) };
+}
+
+fn slint_key_to_vk(key: &str) -> Option<u32> {
+    if let Some(ch) = key.chars().next().filter(|_| key.chars().count() == 1) {
+        // Map Slint Unicode private-use key constants to Win32 VK codes.
+        match ch {
+            '\u{F704}' => return Some(0x70), // F1
+            '\u{F705}' => return Some(0x71), // F2
+            '\u{F706}' => return Some(0x72), // F3
+            '\u{F707}' => return Some(0x73), // F4
+            '\u{F708}' => return Some(0x74), // F5
+            '\u{F709}' => return Some(0x75), // F6
+            '\u{F70A}' => return Some(0x76), // F7
+            '\u{F70B}' => return Some(0x77), // F8
+            '\u{F70C}' => return Some(0x78), // F9
+            '\u{F70D}' => return Some(0x79), // F10
+            '\u{F70E}' => return Some(0x7A), // F11
+            '\u{F70F}' => return Some(0x7B), // F12
+            '\u{F700}' => return Some(0x26), // Up
+            '\u{F701}' => return Some(0x28), // Down
+            '\u{F702}' => return Some(0x25), // Left
+            '\u{F703}' => return Some(0x27), // Right
+            '\u{F727}' => return Some(0x2D), // Insert
+            '\u{007F}' => return Some(0x2E), // Delete
+            '\u{F729}' => return Some(0x24), // Home
+            '\u{F72B}' => return Some(0x23), // End
+            '\u{F72C}' => return Some(0x21), // PageUp
+            '\u{F72D}' => return Some(0x22), // PageDown
+            '\t' => return Some(0x09),       // Tab
+            ' ' => return Some(0x20),        // Space
+            _ => {}
+        }
+    }
+    config::name_to_vk(key)
+}
+
+fn sync_settings_ui(state: &Rc<RefCell<IslandState>>) {
+    SETTINGS_WINDOW.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(sw) = borrow.as_ref() else {
+            return;
+        };
+        let st = state.borrow();
+        sw.set_lang_idx(st.cfg.lang.to_index());
+        sw.set_island_style_idx(st.cfg.style.to_index());
+        sw.set_lite_mode(st.cfg.lite_mode);
+        sw.set_gaming_mode(st.cfg.gaming_mode);
+        sw.set_dock_edge_idx(st.cfg.dock_edge.to_index());
+        sw.set_position_locked(st.cfg.locked);
+        sw.set_monitor_count(st.monitors.len() as i32);
+        sw.set_active_monitor_idx(st.active_monitor.index as i32);
+        sw.set_show_player(st.cfg.show_player);
+        sw.set_show_device_picker(st.cfg.show_device_picker);
+        sw.set_show_master_volume(st.cfg.show_master_volume);
+        sw.set_show_mic(st.cfg.show_mic);
+        sw.set_show_mixer(st.cfg.show_mixer);
+        sw.set_show_perf_hud(st.cfg.show_perf_hud);
+        sw.set_hotkey_toggle_label(st.cfg.hotkey_toggle.format().into());
+        sw.set_hotkey_mic_label(st.cfg.hotkey_mic_mute.format().into());
+        sw.set_autostart_enabled(autostart::is_enabled());
+    });
+}
+
+fn open_settings_window(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let already_open = SETTINGS_WINDOW.with(|cell| {
+        if let Some(sw) = cell.borrow().as_ref() {
+            let _ = sw.show();
+            true
+        } else {
+            false
+        }
+    });
+    if already_open {
+        sync_settings_ui(state);
+        return;
+    }
+
+    let Ok(sw) = SettingsWindow::new() else {
+        return;
+    };
+
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_set_language(move |idx| {
+            let lang = if idx == 1 { Language::Ru } else { Language::En };
+            set_language(&st, &ui_cb, lang);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_set_style(move |idx| {
+            set_island_style(&st, &ui_cb, IslandStyle::from_index(idx));
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_toggle_lite_mode(move || {
+            toggle_lite_mode(&st, &ui_cb);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_toggle_gaming_mode(move || {
+            toggle_gaming_mode(&st, &ui_cb);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_set_dock_edge(move |idx| {
+            set_dock_edge(&st, &ui_cb, DockEdge::from_index(idx));
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_toggle_lock(move || {
+            let next = !st.borrow().cfg.locked;
+            set_position_locked(&st, &ui_cb, next);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_reset_layout(move || {
+            reset_layout(&st, &ui_cb);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_cycle_monitor(move || {
+            cycle_monitor(&st, &ui_cb);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_toggle_element(move |idx| {
+            let kind = match idx {
+                0 => ElementKind::Player,
+                1 => ElementKind::DevicePicker,
+                2 => ElementKind::MasterVolume,
+                3 => ElementKind::Mic,
+                4 => ElementKind::Mixer,
+                _ => ElementKind::PerfHud,
+            };
+            toggle_element(&st, &ui_cb, kind);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        sw.on_toggle_autostart(move || {
+            let next = !autostart::is_enabled();
+            let _ = autostart::set_enabled(next);
+            sync_settings_ui(&st);
+        });
+    }
+    {
+        let sw_weak = sw.as_weak();
+        let st = Rc::clone(state);
+        sw.on_start_record_hotkey(move |target| {
+            if let Some(s) = sw_weak.upgrade() {
+                let lang = st.borrow().cfg.lang;
+                s.set_recording_target(target);
+                s.set_hotkey_hint(match lang {
+                    Language::En => "Press combo (e.g. Ctrl+Alt+F9) or Esc to cancel".into(),
+                    Language::Ru => "Нажмите комбинацию (напр. Ctrl+Alt+F9) или Esc".into(),
+                });
+            }
+        });
+    }
+    {
+        let sw_weak = sw.as_weak();
+        sw.on_cancel_record_hotkey(move || {
+            if let Some(s) = sw_weak.upgrade() {
+                s.set_recording_target(0);
+                s.set_hotkey_hint("".into());
+            }
+        });
+    }
+    {
+        let sw_weak = sw.as_weak();
+        let st = Rc::clone(state);
+        sw.on_record_key_pressed(move |key_text, ctrl, alt, shift| {
+            let Some(s) = sw_weak.upgrade() else {
+                return;
+            };
+            let target = s.get_recording_target();
+            if target == 0 {
+                return;
+            }
+            let lang = st.borrow().cfg.lang;
+            let Some(vk) = slint_key_to_vk(key_text.as_str()) else {
+                return;
+            };
+            let is_fn = (0x70..=0x7B).contains(&vk);
+            if !ctrl && !alt && !shift && !is_fn {
+                s.set_hotkey_hint(match lang {
+                    Language::En => "Use Ctrl, Alt, or Shift (or F1–F12)".into(),
+                    Language::Ru => "Нужен Ctrl, Alt или Shift (или F1–F12)".into(),
+                });
+                return;
+            }
+            let hk = Hotkey {
+                ctrl,
+                alt,
+                shift,
+                vk,
+            };
+            let (ok, toggle_label) = {
+                let mut g = st.borrow_mut();
+                let reg_ok = if let Some(hwnd) = g.hwnd {
+                    if target == 1 {
+                        window::register_toggle_hotkey(hwnd, hk)
+                    } else {
+                        window::register_mic_hotkey(hwnd, hk)
+                    }
+                } else {
+                    true
+                };
+                if reg_ok {
+                    if target == 1 {
+                        g.cfg.hotkey_toggle = hk;
+                    } else {
+                        g.cfg.hotkey_mic_mute = hk;
+                    }
+                    g.cfg.save();
+                }
+                (reg_ok, g.cfg.hotkey_toggle.format())
+            };
+
+            if ok {
+                UI_HANDLES.with(|cell| {
+                    if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+                        tray.set_toggle_label(lang, &toggle_label);
+                    }
+                });
+                s.set_recording_target(0);
+                s.set_hotkey_hint(match lang {
+                    Language::En => format!("Saved: {}", hk.format()).into(),
+                    Language::Ru => format!("Сохранено: {}", hk.format()).into(),
+                });
+                sync_settings_ui(&st);
+            } else {
+                s.set_hotkey_hint(match lang {
+                    Language::En => "Hotkey is busy in another app".into(),
+                    Language::Ru => "Комбинация уже занята другой программой".into(),
+                });
+            }
+        });
+    }
+    {
+        sw.on_close_requested(move || {
+            SETTINGS_WINDOW.with(|cell| {
+                if let Some(s) = cell.borrow_mut().take() {
+                    let _ = s.hide();
+                }
+            });
+        });
+    }
+    {
+        sw.window().on_close_requested(move || {
+            SETTINGS_WINDOW.with(|cell| {
+                let _ = cell.borrow_mut().take();
+            });
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    SETTINGS_WINDOW.with(|cell| {
+        *cell.borrow_mut() = Some(sw);
+    });
+    sync_settings_ui(state);
+    SETTINGS_WINDOW.with(|cell| {
+        if let Some(s) = cell.borrow().as_ref() {
+            let _ = s.show();
+        }
+    });
 }

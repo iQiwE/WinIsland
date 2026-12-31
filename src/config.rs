@@ -124,6 +124,180 @@ impl IslandStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: u32,
+}
+
+impl Hotkey {
+    pub const fn default_toggle() -> Self {
+        Self {
+            ctrl: false,
+            alt: true,
+            shift: true,
+            vk: b'I' as u32,
+        }
+    }
+
+    pub const fn default_mic_mute() -> Self {
+        Self {
+            ctrl: false,
+            alt: true,
+            shift: true,
+            vk: b'M' as u32,
+        }
+    }
+
+    pub fn format(&self) -> String {
+        let mut parts: Vec<&str> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        let key_name = vk_to_name(self.vk);
+        if parts.is_empty() {
+            key_name
+        } else {
+            format!("{}+{}", parts.join("+"), key_name)
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut vk: Option<u32> = None;
+
+        for raw in s.split('+') {
+            let tok = raw.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            match tok.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "alt" => alt = true,
+                "shift" => shift = true,
+                other => {
+                    vk = name_to_vk(other);
+                }
+            }
+        }
+
+        let vk = vk?;
+        // Require at least one modifier for safety (except F1-F12).
+        let is_fn = (0x70..=0x7B).contains(&vk);
+        if !ctrl && !alt && !shift && !is_fn {
+            return None;
+        }
+
+        Some(Self {
+            ctrl,
+            alt,
+            shift,
+            vk,
+        })
+    }
+}
+
+pub fn name_to_vk(name: &str) -> Option<u32> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.len() == 1 {
+        let ch = lower.as_bytes()[0];
+        if ch.is_ascii_lowercase() {
+            return Some(ch.to_ascii_uppercase() as u32);
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch as u32);
+        }
+        return match ch {
+            b'-' => Some(0xBD),
+            b'=' => Some(0xBB),
+            b'[' => Some(0xDB),
+            b']' => Some(0xDD),
+            b'\\' => Some(0xDC),
+            b';' => Some(0xBA),
+            b'\'' => Some(0xDE),
+            b',' => Some(0xBC),
+            b'.' => Some(0xBE),
+            b'/' => Some(0xBF),
+            b'`' => Some(0xC0),
+            b' ' => Some(0x20),
+            _ => None,
+        };
+    }
+    match lower.as_str() {
+        "space" => Some(0x20),
+        "tab" => Some(0x09),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "insert" | "ins" => Some(0x2D),
+        "delete" | "del" => Some(0x2E),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "up" => Some(0x26),
+        "down" => Some(0x28),
+        "left" => Some(0x25),
+        "right" => Some(0x27),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        _ => None,
+    }
+}
+
+fn vk_to_name(vk: u32) -> String {
+    if (b'A' as u32..=b'Z' as u32).contains(&vk) || (b'0' as u32..=b'9' as u32).contains(&vk) {
+        return (vk as u8 as char).to_string();
+    }
+    if (0x70..=0x7B).contains(&vk) {
+        return format!("F{}", vk - 0x70 + 1);
+    }
+    match vk {
+        0x20 => "Space",
+        0x09 => "Tab",
+        0x24 => "Home",
+        0x23 => "End",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x26 => "Up",
+        0x28 => "Down",
+        0x25 => "Left",
+        0x27 => "Right",
+        0xBD => "-",
+        0xBB => "=",
+        0xDB => "[",
+        0xDD => "]",
+        0xDC => "\\",
+        0xBA => ";",
+        0xDE => "'",
+        0xBC => ",",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        _ => "?",
+    }
+    .to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Край экрана, к которому прикреплён островок.
@@ -132,6 +306,8 @@ pub struct AppConfig {
     pub style: IslandStyle,
     /// Лайт-режим: отключает системное размытие DWM Acrylic (для слабых встроек и игр).
     pub lite_mode: bool,
+    /// Автоматический игровой режим: отключает размытие при полноэкранном приложении/игре.
+    pub gaming_mode: bool,
     /// Язык интерфейса: английский или русский.
     pub lang: Language,
     /// Выбранный монитор (имя устройства Win32, например `\\.\DISPLAY2`). `None` = основной.
@@ -156,6 +332,10 @@ pub struct AppConfig {
     pub show_master_volume: bool,
     pub show_mic: bool,
     pub show_mixer: bool,
+    pub show_perf_hud: bool,
+    /// Настраиваемые глобальные горячие клавиши.
+    pub hotkey_toggle: Hotkey,
+    pub hotkey_mic_mute: Hotkey,
 }
 
 impl Default for AppConfig {
@@ -164,6 +344,7 @@ impl Default for AppConfig {
             dock_edge: DockEdge::Top,
             style: IslandStyle::Matte,
             lite_mode: false,
+            gaming_mode: false,
             lang: Language::En,
             monitor_device: None,
             custom_x: None,
@@ -178,6 +359,9 @@ impl Default for AppConfig {
             show_master_volume: true,
             show_mic: true,
             show_mixer: true,
+            show_perf_hud: false,
+            hotkey_toggle: Hotkey::default_toggle(),
+            hotkey_mic_mute: Hotkey::default_mic_mute(),
         }
     }
 }
@@ -211,6 +395,9 @@ impl AppConfig {
                 }
                 "lite_mode" => {
                     cfg.lite_mode = matches!(val, "1" | "true" | "yes");
+                }
+                "gaming_mode" => {
+                    cfg.gaming_mode = matches!(val, "1" | "true" | "yes");
                 }
                 "lang" => {
                     cfg.lang = Language::from_str(val);
@@ -258,6 +445,17 @@ impl AppConfig {
                 "show_master_volume" => cfg.show_master_volume = matches!(val, "1" | "true" | "yes"),
                 "show_mic" => cfg.show_mic = matches!(val, "1" | "true" | "yes"),
                 "show_mixer" => cfg.show_mixer = matches!(val, "1" | "true" | "yes"),
+                "show_perf_hud" => cfg.show_perf_hud = matches!(val, "1" | "true" | "yes"),
+                "hotkey_toggle" => {
+                    if let Some(hk) = Hotkey::parse(val) {
+                        cfg.hotkey_toggle = hk;
+                    }
+                }
+                "hotkey_mic_mute" => {
+                    if let Some(hk) = Hotkey::parse(val) {
+                        cfg.hotkey_mic_mute = hk;
+                    }
+                }
                 _ => {}
             }
         }
@@ -278,6 +476,10 @@ impl AppConfig {
         out.push_str(&format!(
             "lite_mode={}\n",
             if self.lite_mode { "true" } else { "false" }
+        ));
+        out.push_str(&format!(
+            "gaming_mode={}\n",
+            if self.gaming_mode { "true" } else { "false" }
         ));
         out.push_str(&format!("lang={}\n", self.lang.as_str()));
         if let Some(ref mon) = self.monitor_device {
@@ -305,6 +507,9 @@ impl AppConfig {
         out.push_str(&format!("show_master_volume={}\n", b(self.show_master_volume)));
         out.push_str(&format!("show_mic={}\n", b(self.show_mic)));
         out.push_str(&format!("show_mixer={}\n", b(self.show_mixer)));
+        out.push_str(&format!("show_perf_hud={}\n", b(self.show_perf_hud)));
+        out.push_str(&format!("hotkey_toggle={}\n", self.hotkey_toggle.format()));
+        out.push_str(&format!("hotkey_mic_mute={}\n", self.hotkey_mic_mute.format()));
 
         let _ = fs::write(path, out);
     }

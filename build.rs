@@ -70,6 +70,28 @@ fn compile_ico_to_res(ico_path: &Path, res_path: &Path) {
     }
 
     write_res_entry(&mut res, 14 /* RT_GROUP_ICON */, 1, &grp, 0x1030);
+
+    // Embed requireAdministrator manifest so ETW FPS tracing works automatically on launch.
+    let manifest = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="WinIsland" type="win32"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+    write_res_entry(&mut res, 24 /* RT_MANIFEST */, 1, manifest, 0x0030);
+
     fs::write(res_path, res).expect("Failed to write .res file");
 }
 

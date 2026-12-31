@@ -1,8 +1,7 @@
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::{DockEdge, IslandStyle, Language};
-use crate::window::MonitorBounds;
+use crate::config::Language;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElementKind {
@@ -11,6 +10,7 @@ pub enum ElementKind {
     MasterVolume,
     Mic,
     Mixer,
+    PerfHud,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -20,19 +20,13 @@ pub struct VisibleElements {
     pub master_volume: bool,
     pub mic: bool,
     pub mixer: bool,
+    pub perf_hud: bool,
 }
 
 pub enum TrayAction {
     ToggleVisibility,
-    SetDockEdge(DockEdge),
-    SetStyle(IslandStyle),
-    ToggleLiteMode,
-    SetLanguage(Language),
-    SetMonitor(String),
-    ToggleElement(ElementKind),
     ToggleLock,
-    ResetLayout,
-    ToggleAutostart,
+    OpenSettings,
     CheckOrInstallUpdate,
     Quit,
 }
@@ -40,91 +34,32 @@ pub enum TrayAction {
 pub struct TrayHandles {
     pub icon: TrayIcon,
     pub toggle_item: MenuItem,
-    pub style_menu: Submenu,
-    pub style_matte: CheckMenuItem,
-    pub style_transparent: CheckMenuItem,
-    pub style_lite: CheckMenuItem,
-    pub dock_menu: Submenu,
-    pub dock_top: CheckMenuItem,
-    pub dock_bottom: CheckMenuItem,
-    pub dock_left: CheckMenuItem,
-    pub dock_right: CheckMenuItem,
-    pub elements_menu: Submenu,
-    pub el_player: CheckMenuItem,
-    pub el_device_picker: CheckMenuItem,
-    pub el_master_volume: CheckMenuItem,
-    pub el_mic: CheckMenuItem,
-    pub el_mixer: CheckMenuItem,
-    pub monitor_menu: Option<Submenu>,
-    pub monitor_items: Vec<(String, CheckMenuItem)>,
     pub lock_item: CheckMenuItem,
-    pub reset_item: MenuItem,
-    pub lang_menu: Submenu,
-    pub lang_en: CheckMenuItem,
-    pub lang_ru: CheckMenuItem,
-    pub autostart_item: CheckMenuItem,
+    pub settings_item: MenuItem,
     pub update_item: MenuItem,
     pub quit_item: MenuItem,
 }
 
 impl TrayHandles {
-    pub fn set_dock_edge_checked(&self, edge: DockEdge) {
-        self.dock_top.set_checked(edge == DockEdge::Top);
-        self.dock_bottom.set_checked(edge == DockEdge::Bottom);
-        self.dock_left.set_checked(edge == DockEdge::Left);
-        self.dock_right.set_checked(edge == DockEdge::Right);
+    pub fn set_toggle_label(&self, lang: Language, hotkey: &str) {
+        let label = match lang {
+            Language::En => format!("Show / Hide ({hotkey})"),
+            Language::Ru => format!("Показать / Скрыть ({hotkey})"),
+        };
+        self.toggle_item.set_text(label);
     }
 
-    pub fn set_style_checked(&self, style: IslandStyle) {
-        self.style_matte.set_checked(style == IslandStyle::Matte);
-        self.style_transparent
-            .set_checked(style == IslandStyle::Transparent);
-    }
-
-    pub fn set_lite_mode_checked(&self, lite: bool) {
-        self.style_lite.set_checked(lite);
-    }
-
-    pub fn set_language_checked(&self, lang: Language) {
-        self.lang_en.set_checked(lang == Language::En);
-        self.lang_ru.set_checked(lang == Language::Ru);
-    }
-
-    pub fn set_elements_checked(&self, el: VisibleElements) {
-        self.el_player.set_checked(el.player);
-        self.el_device_picker.set_checked(el.device_picker);
-        self.el_master_volume.set_checked(el.master_volume);
-        self.el_mic.set_checked(el.mic);
-        self.el_mixer.set_checked(el.mixer);
-    }
-
-    pub fn apply_language(&self, lang: Language, available_update_ver: Option<&str>) {
-        self.set_language_checked(lang);
+    pub fn apply_language(
+        &self,
+        lang: Language,
+        toggle_hotkey: &str,
+        available_update_ver: Option<&str>,
+    ) {
+        self.set_toggle_label(lang, toggle_hotkey);
         match lang {
             Language::En => {
-                self.toggle_item.set_text("Show / Hide (Alt+Shift+I)");
-                self.style_menu.set_text("Island Style");
-                self.style_matte.set_text("Matte (Acrylic)");
-                self.style_transparent.set_text("Fully Transparent");
-                self.style_lite.set_text("Lite Mode (No Blur)");
-                self.dock_menu.set_text("Dock Edge");
-                self.dock_top.set_text("Top");
-                self.dock_bottom.set_text("Bottom");
-                self.dock_left.set_text("Left");
-                self.dock_right.set_text("Right");
-                self.elements_menu.set_text("Visible Elements");
-                self.el_player.set_text("Media Player");
-                self.el_device_picker.set_text("Output Device Switcher");
-                self.el_master_volume.set_text("Master Volume");
-                self.el_mic.set_text("Microphone");
-                self.el_mixer.set_text("App Mixer");
-                if let Some(ref m) = self.monitor_menu {
-                    m.set_text("Display (Extended)");
-                }
-                self.lock_item.set_text("Lock Position & Size");
-                self.reset_item.set_text("Reset Position & Size");
-                self.lang_menu.set_text("Language / Язык");
-                self.autostart_item.set_text("Start with Windows");
+                self.lock_item.set_text("Lock Position && Size");
+                self.settings_item.set_text("Settings...");
                 match available_update_ver {
                     Some(v) => self.update_item.set_text(format!("Update to {v} ●")),
                     None => self.update_item.set_text("Check for Updates"),
@@ -132,29 +67,8 @@ impl TrayHandles {
                 self.quit_item.set_text("Quit");
             }
             Language::Ru => {
-                self.toggle_item.set_text("Показать / Скрыть (Alt+Shift+I)");
-                self.style_menu.set_text("Стиль островка");
-                self.style_matte.set_text("Матовый (Acrylic)");
-                self.style_transparent.set_text("Полностью прозрачный");
-                self.style_lite.set_text("Лайт-режим (без размытия)");
-                self.dock_menu.set_text("Закрепить у края");
-                self.dock_top.set_text("Сверху");
-                self.dock_bottom.set_text("Снизу");
-                self.dock_left.set_text("Слева");
-                self.dock_right.set_text("Справа");
-                self.elements_menu.set_text("Элементы на островке");
-                self.el_player.set_text("Плеер (обложка, трек, кнопки)");
-                self.el_device_picker.set_text("Выбор устройства вывода");
-                self.el_master_volume.set_text("Общая громкость");
-                self.el_mic.set_text("Микрофон");
-                self.el_mixer.set_text("Микшер приложений");
-                if let Some(ref m) = self.monitor_menu {
-                    m.set_text("Монитор (расширенный)");
-                }
                 self.lock_item.set_text("Закрепить позицию и размер");
-                self.reset_item.set_text("Сбросить позицию и размер");
-                self.lang_menu.set_text("Язык / Language");
-                self.autostart_item.set_text("Автозапуск");
+                self.settings_item.set_text("Настройки...");
                 match available_update_ver {
                     Some(v) => self.update_item.set_text(format!("Обновить до {v} ●")),
                     None => self.update_item.set_text("Проверить обновления"),
@@ -164,20 +78,16 @@ impl TrayHandles {
         }
     }
 
-    pub fn set_monitor_checked(&self, device_name: &str) {
-        for (dev, item) in &self.monitor_items {
-            item.set_checked(dev.eq_ignore_ascii_case(device_name));
-        }
-    }
-
-    pub fn set_update_available(&self, version: &str, lang: Language) {
-        let label = match lang {
-            Language::En => format!("Update to {version} ●"),
-            Language::Ru => format!("Обновить до {version} ●"),
-        };
-        let tooltip = match lang {
-            Language::En => format!("WinIsland — update {version} available"),
-            Language::Ru => format!("WinIsland — доступно обновление {version}"),
+    pub fn set_update_available(&self, lang: Language, version: &str) {
+        let (label, tooltip) = match lang {
+            Language::En => (
+                format!("Update to {version} ●"),
+                format!("WinIsland — Update available: {version}"),
+            ),
+            Language::Ru => (
+                format!("Обновить до {version} ●"),
+                format!("WinIsland — Доступно обновление: {version}"),
+            ),
         };
         self.update_item.set_text(label);
         if let Ok(badge_icon) = build_pill_icon(true) {
@@ -191,17 +101,11 @@ impl TrayHandles {
     }
 }
 
-/// Creates the system tray icon with submenus for style, dock edge, monitor, language, and updates.
+/// Minimal, clean system tray menu — all configuration lives in the Settings window.
 pub fn init_tray<F>(
-    autostart_enabled: bool,
     position_locked: bool,
-    dock_edge: DockEdge,
-    style: IslandStyle,
-    lite_mode: bool,
     lang: Language,
-    elements: VisibleElements,
-    monitors: &[MonitorBounds],
-    active_monitor_device: &str,
+    toggle_hotkey: &str,
     on_action: F,
 ) -> Result<TrayHandles, String>
 where
@@ -211,204 +115,71 @@ where
     let en = lang == Language::En;
 
     let toggle_item = MenuItem::new(
-        if en { "Show / Hide (Alt+Shift+I)" } else { "Показать / Скрыть (Alt+Shift+I)" },
+        if en {
+            format!("Show / Hide ({toggle_hotkey})")
+        } else {
+            format!("Показать / Скрыть ({toggle_hotkey})")
+        },
         true,
         None,
     );
-
-    let style_menu = Submenu::new(if en { "Island Style" } else { "Стиль островка" }, true);
-    let style_matte = CheckMenuItem::new(
-        if en { "Matte (Acrylic)" } else { "Матовый (Acrylic)" },
-        true,
-        style == IslandStyle::Matte,
-        None,
-    );
-    let style_transparent = CheckMenuItem::new(
-        if en { "Fully Transparent" } else { "Полностью прозрачный" },
-        true,
-        style == IslandStyle::Transparent,
-        None,
-    );
-    let style_lite = CheckMenuItem::new(
-        if en { "Lite Mode (No Blur)" } else { "Лайт-режим (без размытия)" },
-        true,
-        lite_mode,
-        None,
-    );
-    style_menu.append(&style_matte).map_err(|e| e.to_string())?;
-    style_menu
-        .append(&style_transparent)
-        .map_err(|e| e.to_string())?;
-    style_menu
-        .append(&PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
-    style_menu.append(&style_lite).map_err(|e| e.to_string())?;
-
-    let dock_menu = Submenu::new(if en { "Dock Edge" } else { "Закрепить у края" }, true);
-    let dock_top = CheckMenuItem::new(if en { "Top" } else { "Сверху" }, true, dock_edge == DockEdge::Top, None);
-    let dock_bottom = CheckMenuItem::new(if en { "Bottom" } else { "Снизу" }, true, dock_edge == DockEdge::Bottom, None);
-    let dock_left = CheckMenuItem::new(if en { "Left" } else { "Слева" }, true, dock_edge == DockEdge::Left, None);
-    let dock_right = CheckMenuItem::new(if en { "Right" } else { "Справа" }, true, dock_edge == DockEdge::Right, None);
-    dock_menu.append(&dock_top).map_err(|e| e.to_string())?;
-    dock_menu.append(&dock_bottom).map_err(|e| e.to_string())?;
-    dock_menu.append(&dock_left).map_err(|e| e.to_string())?;
-    dock_menu.append(&dock_right).map_err(|e| e.to_string())?;
-
-    let elements_menu = Submenu::new(if en { "Visible Elements" } else { "Элементы на островке" }, true);
-    let el_player = CheckMenuItem::new(
-        if en { "Media Player" } else { "Плеер (обложка, трек, кнопки)" },
-        true,
-        elements.player,
-        None,
-    );
-    let el_device_picker = CheckMenuItem::new(if en { "Output Device Switcher" } else { "Выбор устройства вывода" }, true, elements.device_picker, None);
-    let el_master_volume = CheckMenuItem::new(if en { "Master Volume" } else { "Общая громкость" }, true, elements.master_volume, None);
-    let el_mic = CheckMenuItem::new(if en { "Microphone" } else { "Микрофон" }, true, elements.mic, None);
-    let el_mixer = CheckMenuItem::new(if en { "App Mixer" } else { "Микшер приложений" }, true, elements.mixer, None);
-    elements_menu.append(&el_player).map_err(|e| e.to_string())?;
-    elements_menu.append(&PredefinedMenuItem::separator()).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_device_picker).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_master_volume).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_mic).map_err(|e| e.to_string())?;
-    elements_menu.append(&el_mixer).map_err(|e| e.to_string())?;
-
-    let mut monitor_items: Vec<(String, CheckMenuItem)> = Vec::new();
-    let mut monitor_ids: Vec<(tray_icon::menu::MenuId, String)> = Vec::new();
-    let monitor_menu = if monitors.len() > 1 {
-        let sub = Submenu::new(
-            if en { "Display (Extended)" } else { "Монитор (расширенный)" },
-            true,
-        );
-        for m in monitors {
-            let checked = m.device_name.eq_ignore_ascii_case(active_monitor_device);
-            let item = CheckMenuItem::new(&m.label, true, checked, None);
-            sub.append(&item).map_err(|e| e.to_string())?;
-            monitor_ids.push((item.id().clone(), m.device_name.clone()));
-            monitor_items.push((m.device_name.clone(), item));
-        }
-        Some(sub)
-    } else {
-        None
-    };
-
     let lock_item = CheckMenuItem::new(
-        if en { "Lock Position & Size" } else { "Закрепить позицию и размер" },
+        if en {
+            "Lock Position && Size"
+        } else {
+            "Закрепить позицию и размер"
+        },
         true,
         position_locked,
         None,
     );
-    let reset_item = MenuItem::new(
-        if en { "Reset Position & Size" } else { "Сбросить позицию и размер" },
+    let settings_item = MenuItem::new(
+        if en { "Settings..." } else { "Настройки..." },
         true,
         None,
     );
-
-    let lang_menu = Submenu::new(if en { "Language / Язык" } else { "Язык / Language" }, true);
-    let lang_en = CheckMenuItem::new("English", true, lang == Language::En, None);
-    let lang_ru = CheckMenuItem::new("Русский", true, lang == Language::Ru, None);
-    lang_menu.append(&lang_en).map_err(|e| e.to_string())?;
-    lang_menu.append(&lang_ru).map_err(|e| e.to_string())?;
-
-    let separator_top = PredefinedMenuItem::separator();
-    let autostart_item = CheckMenuItem::new(
-        if en { "Start with Windows" } else { "Автозапуск" },
-        true,
-        autostart_enabled,
-        None,
-    );
+    let sep_mid = PredefinedMenuItem::separator();
     let update_item = MenuItem::new(
-        if en { "Check for Updates" } else { "Проверить обновления" },
+        if en {
+            "Check for Updates"
+        } else {
+            "Проверить обновления"
+        },
         true,
         None,
     );
-    let separator = PredefinedMenuItem::separator();
+    let sep_bot = PredefinedMenuItem::separator();
     let quit_item = MenuItem::new(if en { "Quit" } else { "Выход" }, true, None);
 
     menu.append(&toggle_item).map_err(|e| e.to_string())?;
-    menu.append(&style_menu).map_err(|e| e.to_string())?;
-    menu.append(&elements_menu).map_err(|e| e.to_string())?;
-    menu.append(&dock_menu).map_err(|e| e.to_string())?;
-    if let Some(ref sub) = monitor_menu {
-        menu.append(sub).map_err(|e| e.to_string())?;
-    }
     menu.append(&lock_item).map_err(|e| e.to_string())?;
-    menu.append(&reset_item).map_err(|e| e.to_string())?;
-    menu.append(&lang_menu).map_err(|e| e.to_string())?;
-    menu.append(&separator_top).map_err(|e| e.to_string())?;
-    menu.append(&autostart_item).map_err(|e| e.to_string())?;
+    menu.append(&settings_item).map_err(|e| e.to_string())?;
+    menu.append(&sep_mid).map_err(|e| e.to_string())?;
     menu.append(&update_item).map_err(|e| e.to_string())?;
-    menu.append(&separator).map_err(|e| e.to_string())?;
+    menu.append(&sep_bot).map_err(|e| e.to_string())?;
     menu.append(&quit_item).map_err(|e| e.to_string())?;
 
     let toggle_id = toggle_item.id().clone();
-    let matte_id = style_matte.id().clone();
-    let trans_id = style_transparent.id().clone();
-    let lite_id = style_lite.id().clone();
-    let top_id = dock_top.id().clone();
-    let bottom_id = dock_bottom.id().clone();
-    let left_id = dock_left.id().clone();
-    let right_id = dock_right.id().clone();
     let lock_id = lock_item.id().clone();
-    let reset_id = reset_item.id().clone();
-    let lang_en_id = lang_en.id().clone();
-    let lang_ru_id = lang_ru.id().clone();
-    let el_player_id = el_player.id().clone();
-    let el_dev_id = el_device_picker.id().clone();
-    let el_master_id = el_master_volume.id().clone();
-    let el_mic_id = el_mic.id().clone();
-    let el_mixer_id = el_mixer.id().clone();
-    let autostart_id = autostart_item.id().clone();
+    let settings_id = settings_item.id().clone();
     let update_id = update_item.id().clone();
     let quit_id = quit_item.id().clone();
 
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         if event.id == quit_id {
             on_action(TrayAction::Quit);
-        } else if event.id == autostart_id {
-            on_action(TrayAction::ToggleAutostart);
         } else if event.id == update_id {
             on_action(TrayAction::CheckOrInstallUpdate);
-        } else if event.id == lang_en_id {
-            on_action(TrayAction::SetLanguage(Language::En));
-        } else if event.id == lang_ru_id {
-            on_action(TrayAction::SetLanguage(Language::Ru));
-        } else if event.id == el_player_id {
-            on_action(TrayAction::ToggleElement(ElementKind::Player));
-        } else if event.id == el_dev_id {
-            on_action(TrayAction::ToggleElement(ElementKind::DevicePicker));
-        } else if event.id == el_master_id {
-            on_action(TrayAction::ToggleElement(ElementKind::MasterVolume));
-        } else if event.id == el_mic_id {
-            on_action(TrayAction::ToggleElement(ElementKind::Mic));
-        } else if event.id == el_mixer_id {
-            on_action(TrayAction::ToggleElement(ElementKind::Mixer));
+        } else if event.id == settings_id {
+            on_action(TrayAction::OpenSettings);
         } else if event.id == toggle_id {
             on_action(TrayAction::ToggleVisibility);
-        } else if event.id == matte_id {
-            on_action(TrayAction::SetStyle(IslandStyle::Matte));
-        } else if event.id == trans_id {
-            on_action(TrayAction::SetStyle(IslandStyle::Transparent));
-        } else if event.id == lite_id {
-            on_action(TrayAction::ToggleLiteMode);
-        } else if event.id == top_id {
-            on_action(TrayAction::SetDockEdge(DockEdge::Top));
-        } else if event.id == bottom_id {
-            on_action(TrayAction::SetDockEdge(DockEdge::Bottom));
-        } else if event.id == left_id {
-            on_action(TrayAction::SetDockEdge(DockEdge::Left));
-        } else if event.id == right_id {
-            on_action(TrayAction::SetDockEdge(DockEdge::Right));
         } else if event.id == lock_id {
             on_action(TrayAction::ToggleLock);
-        } else if event.id == reset_id {
-            on_action(TrayAction::ResetLayout);
-        } else if let Some((_, dev)) = monitor_ids.iter().find(|(id, _)| *id == event.id) {
-            on_action(TrayAction::SetMonitor(dev.clone()));
         }
     })));
 
     let icon = build_pill_icon(false)?;
-
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("WinIsland — Dynamic Island")
@@ -419,29 +190,8 @@ where
     Ok(TrayHandles {
         icon: tray,
         toggle_item,
-        style_menu,
-        style_matte,
-        style_transparent,
-        style_lite,
-        dock_menu,
-        dock_top,
-        dock_bottom,
-        dock_left,
-        dock_right,
-        elements_menu,
-        el_player,
-        el_device_picker,
-        el_master_volume,
-        el_mic,
-        el_mixer,
-        monitor_menu,
-        monitor_items,
         lock_item,
-        reset_item,
-        lang_menu,
-        lang_en,
-        lang_ru,
-        autostart_item,
+        settings_item,
         update_item,
         quit_item,
     })

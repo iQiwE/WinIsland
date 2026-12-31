@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
-    RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, RDW_FRAME,
-    RDW_INVALIDATE, RDW_UPDATENOW,
+    MonitorFromWindow, RedrawWindow, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -25,16 +25,17 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, 
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
-    VK_LBUTTON,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, VK_LBUTTON,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, ITaskbarList, RemoveWindowSubclass, SetWindowSubclass, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, IsIconic, RegisterClassW, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_HOTKEY,
@@ -46,12 +47,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const NO_ACTIVATE_SUBCLASS_ID: usize = 0x5749_4E49; // "WINI"
 const HOTKEY_TOGGLE_ID: i32 = 1;
+const HOTKEY_MIC_MUTE_ID: i32 = 2;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 const MONITORINFOF_PRIMARY: u32 = 1;
 
 static HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static MIC_HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static FOREGROUND_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,11 +95,19 @@ pub fn hwnd_from_winit(window: &WinitWindow) -> Option<HWND> {
 /// Настраивает окно островка: не забирает фокус у игр, не отображается в панели задач,
 /// всегда поверх всех окон, включает нативный Acrylic blur через DWM API
 /// и регистрирует глобальную горячую клавишу `Alt+Shift+I`.
-pub fn configure_island_window<F>(hwnd: HWND, on_hotkey: F) -> BackdropKind
+pub fn configure_island_window<F, G>(
+    hwnd: HWND,
+    toggle_hotkey: crate::config::Hotkey,
+    mic_hotkey: crate::config::Hotkey,
+    on_hotkey: F,
+    on_mic_hotkey: G,
+) -> BackdropKind
 where
     F: Fn() + Send + Sync + 'static,
+    G: Fn() + Send + Sync + 'static,
 {
     let _ = HOTKEY_CALLBACK.set(Box::new(on_hotkey));
+    let _ = MIC_HOTKEY_CALLBACK.set(Box::new(on_mic_hotkey));
 
     unsafe {
         // 1. Обычные стили: чистый WS_POPUP без системного заголовка/кнопки закрытия «×».
@@ -136,13 +147,9 @@ where
         // Принудительно удаляем вкладку с панели задач (fix для Win7-оболочек / StartAllBack / RetroBar).
         remove_from_taskbar(hwnd);
 
-        // 3. Глобальный хоткей Alt + Shift + I для показа/скрытия островка.
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_TOGGLE_ID,
-            MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-            b'I' as u32,
-        );
+        // 3. Регистрируем глобальные хоткеи из конфига.
+        let _ = register_toggle_hotkey(hwnd, toggle_hotkey);
+        let _ = register_mic_hotkey(hwnd, mic_hotkey);
 
         // 3. Расширяем прозрачную DWM-рамку на всю клиентскую область.
         let margins = MARGINS {
@@ -406,6 +413,41 @@ pub fn is_foreground_app_active(own_hwnd: HWND) -> bool {
     }
 }
 
+/// Возвращает `true`, если активное окно (не оболочка и не сам островок) занимает весь монитор.
+pub fn is_fullscreen_app_active(island_hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() || fg == island_hwnd || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class_buf);
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if matches!(
+                class_name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            ) {
+                return false;
+            }
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(fg, &mut rect).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+    }
+}
+
 /// Устанавливает лёгкие out-of-context хуки Windows на смену активного окна / сворачивание.
 pub fn install_foreground_hooks<F>(on_change: F) -> Vec<HWINEVENTHOOK>
 where
@@ -569,6 +611,31 @@ pub fn remove_from_taskbar(hwnd: HWND) {
 pub fn hide_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+pub fn register_toggle_hotkey(hwnd: HWND, hk: crate::config::Hotkey) -> bool {
+    register_hotkey_id(hwnd, HOTKEY_TOGGLE_ID, hk)
+}
+
+pub fn register_mic_hotkey(hwnd: HWND, hk: crate::config::Hotkey) -> bool {
+    register_hotkey_id(hwnd, HOTKEY_MIC_MUTE_ID, hk)
+}
+
+fn register_hotkey_id(hwnd: HWND, id: i32, hk: crate::config::Hotkey) -> bool {
+    let mut mods = MOD_NOREPEAT;
+    if hk.ctrl {
+        mods |= MOD_CONTROL;
+    }
+    if hk.alt {
+        mods |= MOD_ALT;
+    }
+    if hk.shift {
+        mods |= MOD_SHIFT;
+    }
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, id);
+        RegisterHotKey(hwnd, id, mods, hk.vk).is_ok()
     }
 }
 
@@ -783,10 +850,17 @@ unsafe extern "system" fn no_activate_subclass(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 as i32 == HOTKEY_MIC_MUTE_ID {
+                if let Some(cb) = MIC_HOTKEY_CALLBACK.get() {
+                    cb();
+                }
+                return LRESULT(0);
+            }
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }
         WM_NCDESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_MIC_MUTE_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(no_activate_subclass), NO_ACTIVATE_SUBCLASS_ID);
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }

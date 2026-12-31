@@ -5171,7 +5171,7 @@ dependencies = [
 
 [[package]]
 name = "win-island"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "raw-window-handle",
  "slint",

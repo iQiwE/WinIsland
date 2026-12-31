@@ -1,0 +1,508 @@
+component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled();
+
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    background: root.checked ? #6ce5a5 : rgba(255, 255, 255, 0.14);
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.checked ? #101418 : rgba(255, 255, 255, 0.85);
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component SettingToggleRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> checked: false;
+    callback toggled();
+
+    height: 26px;
+    spacing: 8px;
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.label;
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.86);
+        vertical-alignment: center;
+    }
+
+    ToggleSwitch {
+        y: (parent.height - self.height) / 2;
+        checked: root.checked;
+        toggled => { root.toggled(); }
+    }
+}
+
+component SectionTitle inherits Text {
+    font-size: 10px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.45);
+    height: 16px;
+    vertical-alignment: bottom;
+}
+
+component PillOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 24px;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    background: root.active
+        ? rgba(108, 229, 165, 0.22)
+        : (touch.has-hover ? rgba(255, 255, 255, 0.10) : rgba(255, 255, 255, 0.05));
+    border-width: 1px;
+    border-color: root.active ? rgba(108, 229, 165, 0.45) : rgba(255, 255, 255, 0.07);
+
+    Text {
+        text: root.label;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? #6ce5a5 : rgba(255, 255, 255, 0.78);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: root.lang-idx == 0 ? "WinIsland Settings" : "Настройки WinIsland";
+    icon: @image-url("../assets/icon-preview.png");
+    width: 420px;
+    height: 620px;
+    background: #14151a;
+
+    in property <int> lang-idx: 0;
+    in property <int> island-style-idx: 0;
+    in property <bool> lite-mode: false;
+    in property <bool> gaming-mode: false;
+    in property <int> dock-edge-idx: 0;
+    in property <bool> position-locked: false;
+    in property <int> monitor-count: 1;
+    in property <int> active-monitor-idx: 0;
+
+    in property <bool> show-player: true;
+    in property <bool> show-device-picker: true;
+    in property <bool> show-master-volume: true;
+    in property <bool> show-mic: true;
+    in property <bool> show-mixer: true;
+    in property <bool> show-perf-hud: false;
+    in property <bool> autostart-enabled: false;
+
+    in property <string> hotkey-toggle-label: "Alt+Shift+I";
+    in property <string> hotkey-mic-label: "Alt+Shift+M";
+    in property <int> recording-target: 0; // 0 = none, 1 = toggle, 2 = mic mute
+    in property <string> hotkey-hint: "";
+
+    callback set-language(int);
+    callback set-style(int);
+    callback toggle-lite-mode();
+    callback toggle-gaming-mode();
+    callback set-dock-edge(int);
+    callback toggle-lock();
+    callback reset-layout();
+    callback cycle-monitor();
+    callback toggle-element(int); // 0=player, 1=device, 2=master, 3=mic, 4=mixer, 5=perf_hud
+    callback toggle-autostart();
+    callback start-record-hotkey(int);
+    callback record-key-pressed(string, bool, bool, bool); // key_text, ctrl, alt, shift
+    callback cancel-record-hotkey();
+    callback close-requested();
+
+    key-scope := FocusScope {
+        key-pressed(event) => {
+            if (root.recording-target != 0) {
+                if (event.text == Key.Escape) {
+                    root.cancel-record-hotkey();
+                    return accept;
+                }
+                if (event.text != "" &&
+                    event.text != Key.Control &&
+                    event.text != Key.Shift &&
+                    event.text != Key.Alt &&
+                    event.text != Key.AltGr &&
+                    event.text != Key.Meta) {
+                    root.record-key-pressed(
+                        event.text,
+                        event.modifiers.control,
+                        event.modifiers.alt,
+                        event.modifiers.shift
+                    );
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: parent.width;
+            content-height: content-col.preferred-height;
+            interactive: true;
+
+            content-col := VerticalLayout {
+                width: parent.width;
+                padding: 18px;
+                spacing: 10px;
+
+            // Header
+            HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.lang-idx == 0 ? "WinIsland Settings" : "Настройки WinIsland";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #f5f5fa;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 68px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: rgba(255, 255, 255, 0.06);
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.09);
+
+                    HorizontalLayout {
+                        padding: 2px;
+                        spacing: 2px;
+
+                        PillOption {
+                            height: 20px;
+                            label: "EN";
+                            active: root.lang-idx == 0;
+                            clicked => { root.set-language(0); }
+                        }
+
+                        PillOption {
+                            height: 20px;
+                            label: "RU";
+                            active: root.lang-idx == 1;
+                            clicked => { root.set-language(1); }
+                        }
+                    }
+                }
+            }
+
+            // Style & Modes
+            SectionTitle { text: root.lang-idx == 0 ? "STYLE & MODES" : "СТИЛЬ И РЕЖИМЫ"; }
+            Rectangle {
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.04);
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.07);
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Matte (Acrylic)" : "Матовый (Acrylic)";
+                            active: root.island-style-idx == 0;
+                            clicked => { root.set-style(0); }
+                        }
+
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Fully Transparent" : "Прозрачный";
+                            active: root.island-style-idx == 1;
+                            clicked => { root.set-style(1); }
+                        }
+                    }
+
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Lite Mode (No Blur)" : "Лайт-режим (без размытия)";
+                        checked: root.lite-mode;
+                        toggled => { root.toggle-lite-mode(); }
+                    }
+
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Gaming Mode (Auto)" : "Игровой режим (авто)";
+                        checked: root.gaming-mode;
+                        toggled => { root.toggle-gaming-mode(); }
+                    }
+                }
+            }
+
+            // Position & Dock
+            SectionTitle { text: root.lang-idx == 0 ? "POSITION & DOCK" : "ПОЗИЦИЯ И КРАЙ"; }
+            Rectangle {
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.04);
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.07);
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Top" : "Сверху";
+                            active: root.dock-edge-idx == 0;
+                            clicked => { root.set-dock-edge(0); }
+                        }
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Bottom" : "Снизу";
+                            active: root.dock-edge-idx == 1;
+                            clicked => { root.set-dock-edge(1); }
+                        }
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Left" : "Слева";
+                            active: root.dock-edge-idx == 2;
+                            clicked => { root.set-dock-edge(2); }
+                        }
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Right" : "Справа";
+                            active: root.dock-edge-idx == 3;
+                            clicked => { root.set-dock-edge(3); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        if root.monitor-count > 1: PillOption {
+                            label: (root.lang-idx == 0 ? "Display " : "Экран ") + (root.active-monitor-idx + 1) + "/" + root.monitor-count;
+                            active: false;
+                            clicked => { root.cycle-monitor(); }
+                        }
+
+                        PillOption {
+                            label: root.position-locked
+                                ? (root.lang-idx == 0 ? "Locked" : "Закреплено")
+                                : (root.lang-idx == 0 ? "Unlocked" : "Свободно");
+                            active: root.position-locked;
+                            clicked => { root.toggle-lock(); }
+                        }
+
+                        PillOption {
+                            label: root.lang-idx == 0 ? "Reset Position" : "Сбросить";
+                            active: false;
+                            clicked => { root.reset-layout(); }
+                        }
+                    }
+                }
+            }
+
+            // Visible Elements
+            SectionTitle { text: root.lang-idx == 0 ? "VISIBLE ELEMENTS" : "ЭЛЕМЕНТЫ НА ОСТРОВКЕ"; }
+            Rectangle {
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.04);
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.07);
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 2px;
+
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Media Player" : "Плеер (обложка, трек, кнопки)";
+                        checked: root.show-player;
+                        toggled => { root.toggle-element(0); }
+                    }
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Output Device Switcher" : "Выбор устройства вывода";
+                        checked: root.show-device-picker;
+                        toggled => { root.toggle-element(1); }
+                    }
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Master Volume" : "Общая громкость";
+                        checked: root.show-master-volume;
+                        toggled => { root.toggle-element(2); }
+                    }
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Microphone" : "Микрофон";
+                        checked: root.show-mic;
+                        toggled => { root.toggle-element(3); }
+                    }
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "App Mixer" : "Микшер приложений";
+                        checked: root.show-mixer;
+                        toggled => { root.toggle-element(4); }
+                    }
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Performance HUD (CPU/RAM/GPU/FPS)" : "Мини-HUD (CPU/RAM/GPU/FPS)";
+                        checked: root.show-perf-hud;
+                        toggled => { root.toggle-element(5); }
+                    }
+                }
+            }
+
+            // Hotkeys
+            SectionTitle { text: root.lang-idx == 0 ? "HOTKEYS (CLICK TO CHANGE)" : "ГОРЯЧИЕ КЛАВИШИ (КЛИК ДЛЯ СМЕНЫ)"; }
+            Rectangle {
+                border-radius: 8px;
+                background: rgba(255, 255, 255, 0.04);
+                border-width: 1px;
+                border-color: rgba(255, 255, 255, 0.07);
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        height: 26px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.lang-idx == 0 ? "Show / Hide Island" : "Показать / Скрыть остров";
+                            font-size: 12px;
+                            color: rgba(255, 255, 255, 0.86);
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 132px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: root.recording-target == 1
+                                ? rgba(245, 184, 90, 0.22)
+                                : (hk1-touch.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.07));
+                            border-width: 1px;
+                            border-color: root.recording-target == 1
+                                ? #f5b85a
+                                : rgba(255, 255, 255, 0.12);
+
+                            Text {
+                                text: root.recording-target == 1
+                                    ? (root.lang-idx == 0 ? "Press keys..." : "Нажмите клавиши...")
+                                    : root.hotkey-toggle-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.recording-target == 1 ? #f5b85a : #f5f5fa;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            hk1-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.start-record-hotkey(1);
+                                    key-scope.focus();
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 26px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.lang-idx == 0 ? "Mic Mute (Push-to-Mute)" : "Mute микрофона";
+                            font-size: 12px;
+                            color: rgba(255, 255, 255, 0.86);
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 132px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: root.recording-target == 2
+                                ? rgba(245, 184, 90, 0.22)
+                                : (hk2-touch.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.07));
+                            border-width: 1px;
+                            border-color: root.recording-target == 2
+                                ? #f5b85a
+                                : rgba(255, 255, 255, 0.12);
+
+                            Text {
+                                text: root.recording-target == 2
+                                    ? (root.lang-idx == 0 ? "Press keys..." : "Нажмите клавиши...")
+                                    : root.hotkey-mic-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.recording-target == 2 ? #f5b85a : #f5f5fa;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            hk2-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.start-record-hotkey(2);
+                                    key-scope.focus();
+                                }
+                            }
+                        }
+                    }
+
+                    if root.hotkey-hint != "": Text {
+                        text: root.hotkey-hint;
+                        font-size: 10px;
+                        color: rgba(245, 184, 90, 0.90);
+                    }
+                }
+            }
+
+            // General / Footer
+            HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+
+                SettingToggleRow {
+                    horizontal-stretch: 1;
+                    label: root.lang-idx == 0 ? "Start with Windows (Admin)" : "Автозапуск (Админ)";
+                    checked: root.autostart-enabled;
+                    toggled => { root.toggle-autostart(); }
+                }
+
+                Rectangle {
+                    width: 82px;
+                    height: 26px;
+                    border-radius: 6px;
+                    background: close-touch.has-hover ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.08);
+                    border-width: 1px;
+                    border-color: rgba(255, 255, 255, 0.10);
+
+                    Text {
+                        text: root.lang-idx == 0 ? "Close" : "Закрыть";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: #f5f5fa;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
