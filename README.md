@@ -40,18 +40,6 @@ Live media controls, per-app Core Audio mixer, real-time **CPU / RAM / GPU / FPS
 
 ---
 
-## Screenshots
-
-<div align="center">
-
-| Expanded Panel (Media, Device Switcher, Volume, Mic & Mixer) | Performance HUD (CPU / RAM / GPU / FPS) |
-| :---: | :---: |
-| <img src="assets/expanded.png" alt="Expanded WinIsland panel" width="320" /> | <img src="assets/hud.png" alt="Performance HUD" width="320" /> |
-
-</div>
-
----
-
 ## Features
 
 ### Gaming & Performance HUD
