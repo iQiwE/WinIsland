@@ -367,6 +367,8 @@ export component IslandWindow inherits Window {
     in property <int> island-style-idx: 0;
     in property <bool> lite-mode: false;
     in property <bool> gaming-active: false;
+    in property <bool> click-through: false;
+    in property <int> hud-pair-idx: 0;
     in property <bool> show-perf-hud: false;
     in property <int> cpu-percent: 0;
     in property <int> ram-percent: 0;
@@ -492,7 +494,7 @@ export component IslandWindow inherits Window {
             }
 
             // Explicit pixel layout avoids Slint HorizontalLayout shrinking MarqueeTitle to 0px.
-            if root.show-player: Rectangle {
+            if root.show-player && !(root.gaming-active && root.show-perf-hud): Rectangle {
                 x: 12px;
                 y: (parent.height - self.height) / 2;
                 width: 22px;
@@ -521,7 +523,7 @@ export component IslandWindow inherits Window {
                 }
             }
 
-            if root.show-player && root.has-media: MarqueeTitle {
+            if root.show-player && root.has-media && !(root.gaming-active && root.show-perf-hud): MarqueeTitle {
                 x: 42px;
                 y: (parent.height - self.height) / 2;
                 width: Math.max(0px, parent.width - 42px - (root.show-mic ? (root.mic-muted ? 54px : 48px) : 36px));
@@ -530,7 +532,7 @@ export component IslandWindow inherits Window {
                 active: root.island-visible && root.is-playing && !root.expanded;
             }
 
-            if !(root.show-player && root.has-media): Text {
+            if !(root.show-player && root.has-media) && !(root.gaming-active && root.show-perf-hud): Text {
                 width: parent.width;
                 height: parent.height;
                 text: root.idle-face;
@@ -541,8 +543,72 @@ export component IslandWindow inherits Window {
                 vertical-alignment: center;
             }
 
+            // Variant 3: Rotating 2-metric pairs during fullscreen gameplay (zero pill resize!)
+            if root.gaming-active && root.show-perf-hud: HorizontalLayout {
+                x: root.click-through ? 18px : 12px;
+                y: 0px;
+                width: Math.max(0px, parent.width - (root.click-through ? 18px : 12px) - (root.show-mic && root.mic-muted ? 28px : 12px));
+                height: parent.height;
+                alignment: center;
+                spacing: 8px;
+
+                if root.hud-pair-idx == 0: Text {
+                    text: root.fps-value >= 0 ? ("FPS " + root.fps-value) : "FPS —";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.fps-value < 0
+                        ? rgba(245, 245, 250, 0.55)
+                        : (root.fps-value >= 60 ? #6ce5a5 : (root.fps-value >= 30 ? #f5b85a : #f06a6a));
+                    vertical-alignment: center;
+                }
+                if root.hud-pair-idx == 0: Text {
+                    text: "·";
+                    font-size: 12px;
+                    color: rgba(255, 255, 255, 0.35);
+                    vertical-alignment: center;
+                }
+                if root.hud-pair-idx == 0: Text {
+                    text: "GPU " + root.gpu-percent + "%";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.gpu-percent >= 90 ? #f06a6a : (root.gpu-percent >= 70 ? #f5b85a : #6ce5a5);
+                    vertical-alignment: center;
+                }
+
+                if root.hud-pair-idx != 0: Text {
+                    text: "CPU " + root.cpu-percent + "%";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.cpu-percent >= 90 ? #f06a6a : (root.cpu-percent >= 70 ? #f5b85a : #6ce5a5);
+                    vertical-alignment: center;
+                }
+                if root.hud-pair-idx != 0: Text {
+                    text: "·";
+                    font-size: 12px;
+                    color: rgba(255, 255, 255, 0.35);
+                    vertical-alignment: center;
+                }
+                if root.hud-pair-idx != 0: Text {
+                    text: "RAM " + root.ram-percent + "%";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: root.ram-percent >= 90 ? #f06a6a : (root.ram-percent >= 70 ? #f5b85a : #79b8ff);
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.click-through: Rectangle {
+                x: 8px;
+                y: (parent.height - self.height) / 2;
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: #f5b85a;
+                opacity: 0.95;
+            }
+
             if root.show-mic && root.mic-muted: Path {
-                x: root.show-player ? parent.width - 44px : parent.width - 22px;
+                x: (root.show-player && !(root.gaming-active && root.show-perf-hud)) ? parent.width - 44px : parent.width - 22px;
                 y: (parent.height - self.height) / 2;
                 width: 12px;
                 height: 12px;
@@ -553,7 +619,7 @@ export component IslandWindow inherits Window {
                 opacity: 1.0;
             }
 
-            if root.show-mic && !root.mic-muted: Rectangle {
+            if root.show-mic && !root.mic-muted && !(root.gaming-active && root.show-perf-hud): Rectangle {
                 x: root.show-player ? parent.width - 40px : parent.width - 18px;
                 y: (parent.height - self.height) / 2;
                 width: 6px;
@@ -563,7 +629,7 @@ export component IslandWindow inherits Window {
                 opacity: root.chrome-opacity;
             }
 
-            if root.show-player: MiniEqualizer {
+            if root.show-player && !(root.gaming-active && root.show-perf-hud): MiniEqualizer {
                 x: parent.width - self.width - 14px;
                 y: (parent.height - self.height) / 2;
                 playing: root.island-visible && root.is-playing && !root.expanded;

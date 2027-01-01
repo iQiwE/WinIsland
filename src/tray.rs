@@ -26,6 +26,7 @@ pub struct VisibleElements {
 pub enum TrayAction {
     ToggleVisibility,
     ToggleLock,
+    ToggleClickThrough,
     OpenSettings,
     CheckOrInstallUpdate,
     Quit,
@@ -35,12 +36,25 @@ pub struct TrayHandles {
     pub icon: TrayIcon,
     pub toggle_item: MenuItem,
     pub lock_item: CheckMenuItem,
+    pub click_through_item: CheckMenuItem,
     pub settings_item: MenuItem,
     pub update_item: MenuItem,
     pub quit_item: MenuItem,
 }
 
 impl TrayHandles {
+    pub fn set_click_through_checked(&self, enabled: bool) {
+        self.click_through_item.set_checked(enabled);
+    }
+
+    pub fn set_click_through_label(&self, lang: Language, hotkey: &str) {
+        let label = match lang {
+            Language::En => format!("Click-Through ({hotkey})"),
+            Language::Ru => format!("Сквозной клик ({hotkey})"),
+        };
+        self.click_through_item.set_text(label);
+    }
+
     pub fn set_toggle_label(&self, lang: Language, hotkey: &str) {
         let label = match lang {
             Language::En => format!("Show / Hide ({hotkey})"),
@@ -53,9 +67,11 @@ impl TrayHandles {
         &self,
         lang: Language,
         toggle_hotkey: &str,
+        click_through_hotkey: &str,
         available_update_ver: Option<&str>,
     ) {
         self.set_toggle_label(lang, toggle_hotkey);
+        self.set_click_through_label(lang, click_through_hotkey);
         match lang {
             Language::En => {
                 self.lock_item.set_text("Lock Position && Size");
@@ -106,6 +122,7 @@ pub fn init_tray<F>(
     position_locked: bool,
     lang: Language,
     toggle_hotkey: &str,
+    click_through_hotkey: &str,
     on_action: F,
 ) -> Result<TrayHandles, String>
 where
@@ -133,6 +150,16 @@ where
         position_locked,
         None,
     );
+    let click_through_item = CheckMenuItem::new(
+        if en {
+            format!("Click-Through ({click_through_hotkey})")
+        } else {
+            format!("Сквозной клик ({click_through_hotkey})")
+        },
+        true,
+        false,
+        None,
+    );
     let settings_item = MenuItem::new(
         if en { "Settings..." } else { "Настройки..." },
         true,
@@ -153,6 +180,7 @@ where
 
     menu.append(&toggle_item).map_err(|e| e.to_string())?;
     menu.append(&lock_item).map_err(|e| e.to_string())?;
+    menu.append(&click_through_item).map_err(|e| e.to_string())?;
     menu.append(&settings_item).map_err(|e| e.to_string())?;
     menu.append(&sep_mid).map_err(|e| e.to_string())?;
     menu.append(&update_item).map_err(|e| e.to_string())?;
@@ -161,6 +189,7 @@ where
 
     let toggle_id = toggle_item.id().clone();
     let lock_id = lock_item.id().clone();
+    let click_through_id = click_through_item.id().clone();
     let settings_id = settings_item.id().clone();
     let update_id = update_item.id().clone();
     let quit_id = quit_item.id().clone();
@@ -176,6 +205,8 @@ where
             on_action(TrayAction::ToggleVisibility);
         } else if event.id == lock_id {
             on_action(TrayAction::ToggleLock);
+        } else if event.id == click_through_id {
+            on_action(TrayAction::ToggleClickThrough);
         }
     })));
 
@@ -191,6 +222,7 @@ where
         icon: tray,
         toggle_item,
         lock_item,
+        click_through_item,
         settings_item,
         update_item,
         quit_item,

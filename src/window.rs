@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const NO_ACTIVATE_SUBCLASS_ID: usize = 0x5749_4E49; // "WINI"
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const HOTKEY_MIC_MUTE_ID: i32 = 2;
+const HOTKEY_CLICK_THROUGH_ID: i32 = 3;
 const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
@@ -55,6 +56,7 @@ const MONITORINFOF_PRIMARY: u32 = 1;
 
 static HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static MIC_HOTKEY_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static CLICK_THROUGH_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 static FOREGROUND_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,19 +97,23 @@ pub fn hwnd_from_winit(window: &WinitWindow) -> Option<HWND> {
 /// Настраивает окно островка: не забирает фокус у игр, не отображается в панели задач,
 /// всегда поверх всех окон, включает нативный Acrylic blur через DWM API
 /// и регистрирует глобальную горячую клавишу `Alt+Shift+I`.
-pub fn configure_island_window<F, G>(
+pub fn configure_island_window<F, G, H>(
     hwnd: HWND,
     toggle_hotkey: crate::config::Hotkey,
     mic_hotkey: crate::config::Hotkey,
+    click_through_hotkey: crate::config::Hotkey,
     on_hotkey: F,
     on_mic_hotkey: G,
+    on_click_through_hotkey: H,
 ) -> BackdropKind
 where
     F: Fn() + Send + Sync + 'static,
     G: Fn() + Send + Sync + 'static,
+    H: Fn() + Send + Sync + 'static,
 {
     let _ = HOTKEY_CALLBACK.set(Box::new(on_hotkey));
     let _ = MIC_HOTKEY_CALLBACK.set(Box::new(on_mic_hotkey));
+    let _ = CLICK_THROUGH_CALLBACK.set(Box::new(on_click_through_hotkey));
 
     unsafe {
         // 1. Обычные стили: чистый WS_POPUP без системного заголовка/кнопки закрытия «×».
@@ -150,6 +156,7 @@ where
         // 3. Регистрируем глобальные хоткеи из конфига.
         let _ = register_toggle_hotkey(hwnd, toggle_hotkey);
         let _ = register_mic_hotkey(hwnd, mic_hotkey);
+        let _ = register_click_through_hotkey(hwnd, click_through_hotkey);
 
         // 3. Расширяем прозрачную DWM-рамку на всю клиентскую область.
         let margins = MARGINS {
@@ -622,6 +629,35 @@ pub fn register_mic_hotkey(hwnd: HWND, hk: crate::config::Hotkey) -> bool {
     register_hotkey_id(hwnd, HOTKEY_MIC_MUTE_ID, hk)
 }
 
+pub fn register_click_through_hotkey(hwnd: HWND, hk: crate::config::Hotkey) -> bool {
+    register_hotkey_id(hwnd, HOTKEY_CLICK_THROUGH_ID, hk)
+}
+
+/// Включает или выключает режим Click-Through (`WS_EX_TRANSPARENT`),
+/// чтобы клики мыши проходили сквозь островок прямо в игру.
+pub fn set_click_through(hwnd: HWND, enabled: bool) {
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex = if enabled {
+            ex_style | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0
+        } else {
+            ex_style & !WS_EX_TRANSPARENT.0
+        };
+        if new_ex != ex_style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 fn register_hotkey_id(hwnd: HWND, id: i32, hk: crate::config::Hotkey) -> bool {
     let mut mods = MOD_NOREPEAT;
     if hk.ctrl {
@@ -856,11 +892,18 @@ unsafe extern "system" fn no_activate_subclass(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 as i32 == HOTKEY_CLICK_THROUGH_ID {
+                if let Some(cb) = CLICK_THROUGH_CALLBACK.get() {
+                    cb();
+                }
+                return LRESULT(0);
+            }
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }
         WM_NCDESTROY => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
             let _ = UnregisterHotKey(hwnd, HOTKEY_MIC_MUTE_ID);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_CLICK_THROUGH_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(no_activate_subclass), NO_ACTIVATE_SUBCLASS_ID);
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }

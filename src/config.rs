@@ -151,6 +151,15 @@ impl Hotkey {
         }
     }
 
+    pub const fn default_click_through() -> Self {
+        Self {
+            ctrl: false,
+            alt: true,
+            shift: true,
+            vk: b'C' as u32,
+        }
+    }
+
     pub fn format(&self) -> String {
         let mut parts: Vec<&str> = Vec::with_capacity(4);
         if self.ctrl {
@@ -336,6 +345,7 @@ pub struct AppConfig {
     /// Настраиваемые глобальные горячие клавиши.
     pub hotkey_toggle: Hotkey,
     pub hotkey_mic_mute: Hotkey,
+    pub hotkey_click_through: Hotkey,
 }
 
 impl Default for AppConfig {
@@ -362,6 +372,7 @@ impl Default for AppConfig {
             show_perf_hud: false,
             hotkey_toggle: Hotkey::default_toggle(),
             hotkey_mic_mute: Hotkey::default_mic_mute(),
+            hotkey_click_through: Hotkey::default_click_through(),
         }
     }
 }
@@ -456,6 +467,11 @@ impl AppConfig {
                         cfg.hotkey_mic_mute = hk;
                     }
                 }
+                "hotkey_click_through" => {
+                    if let Some(hk) = Hotkey::parse(val) {
+                        cfg.hotkey_click_through = hk;
+                    }
+                }
                 _ => {}
             }
         }
@@ -510,6 +526,10 @@ impl AppConfig {
         out.push_str(&format!("show_perf_hud={}\n", b(self.show_perf_hud)));
         out.push_str(&format!("hotkey_toggle={}\n", self.hotkey_toggle.format()));
         out.push_str(&format!("hotkey_mic_mute={}\n", self.hotkey_mic_mute.format()));
+        out.push_str(&format!(
+            "hotkey_click_through={}\n",
+            self.hotkey_click_through.format()
+        ));
 
         let _ = fs::write(path, out);
     }

@@ -174,6 +174,9 @@ struct IslandState {
     has_active_audio: bool,
     app_in_foreground: bool,
     fullscreen_active: bool,
+    click_through: bool,
+    hud_pair_idx: i32,
+    hud_tick_count: u8,
     idle_face_idx: usize,
     expanded: bool,
     pinned: bool,
@@ -236,6 +239,9 @@ impl IslandState {
             has_active_audio: false,
             app_in_foreground: false,
             fullscreen_active: false,
+            click_through: false,
+            hud_pair_idx: 0,
+            hud_tick_count: 0,
             idle_face_idx: next_idle_face_idx(usize::MAX),
             expanded: false,
             pinned: false,
@@ -451,6 +457,8 @@ impl IslandState {
         let effective_lite = self.cfg.lite_mode || gaming_active;
         ui.set_lite_mode(effective_lite);
         ui.set_gaming_active(gaming_active);
+        ui.set_click_through(self.click_through);
+        ui.set_hud_pair_idx(self.hud_pair_idx);
         ui.set_island_visible(self.visibility != Visibility::Hidden);
         ui.set_lang_idx(self.cfg.lang.to_index());
         ui.set_monitor_count(self.monitors.len() as i32);
@@ -686,11 +694,20 @@ fn sync_perf_hud_timer(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWi
             Duration::from_millis(PERF_HUD_POLL_MS),
             move || {
                 if let Some(ui) = ui_cb.upgrade() {
-                    let snap = st_cb.borrow_mut().sysmon.sample();
+                    let (snap, pair_idx) = {
+                        let mut st = st_cb.borrow_mut();
+                        let snap = st.sysmon.sample();
+                        st.hud_tick_count = st.hud_tick_count.wrapping_add(1);
+                        if st.hud_tick_count % 2 == 0 {
+                            st.hud_pair_idx = if st.hud_pair_idx == 0 { 1 } else { 0 };
+                        }
+                        (snap, st.hud_pair_idx)
+                    };
                     ui.set_cpu_percent(snap.cpu_pct as i32);
                     ui.set_ram_percent(snap.ram_pct as i32);
                     ui.set_gpu_percent(snap.gpu_pct as i32);
                     ui.set_fps_value(snap.fps.map(|f| f as i32).unwrap_or(-1));
+                    ui.set_hud_pair_idx(pair_idx);
                 }
             },
         );
@@ -989,6 +1006,26 @@ fn toggle_gaming_mode(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWin
     sync_settings_ui(state);
 }
 
+fn toggle_click_through(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
+    let enabled = {
+        let mut st = state.borrow_mut();
+        st.click_through = !st.click_through;
+        if let Some(hwnd) = st.hwnd {
+            window::set_click_through(hwnd, st.click_through);
+        }
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_click_through(st.click_through);
+        }
+        st.click_through
+    };
+    UI_HANDLES.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
+            tray.set_click_through_checked(enabled);
+        }
+    });
+    sync_settings_ui(state);
+}
+
 fn toggle_lite_mode(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>) {
     {
         let mut st = state.borrow_mut();
@@ -1002,7 +1039,7 @@ fn toggle_lite_mode(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindo
 }
 
 fn set_language(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, lang: Language) {
-    let (avail_ver, toggle_hk) = {
+    let (avail_ver, toggle_hk, ct_hk) = {
         let mut st = state.borrow_mut();
         st.cfg.lang = lang;
         st.cfg.save();
@@ -1012,11 +1049,12 @@ fn set_language(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandWindow>, 
         (
             st.available_update.as_ref().map(|u| u.version.clone()),
             st.cfg.hotkey_toggle.format(),
+            st.cfg.hotkey_click_through.format(),
         )
     };
     UI_HANDLES.with(|cell| {
         if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
-            tray.apply_language(lang, &toggle_hk, avail_ver.as_deref());
+            tray.apply_language(lang, &toggle_hk, &ct_hk, avail_ver.as_deref());
         }
     });
     sync_settings_ui(state);
@@ -1664,12 +1702,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_idle_face(IDLE_FACES[initial_face_idx].into());
 
     // --- Системный трей (минималистичный; все настройки вынесены в окно Settings) ---
-    let initial_toggle_hk = state.borrow().cfg.hotkey_toggle.format();
+    let (initial_toggle_hk, initial_ct_hk) = {
+        let st = state.borrow();
+        (
+            st.cfg.hotkey_toggle.format(),
+            st.cfg.hotkey_click_through.format(),
+        )
+    };
     let ui_tray = ui_weak.clone();
     let tray_handles = tray::init_tray(
         initial_locked,
         initial_lang,
         &initial_toggle_hk,
+        &initial_ct_hk,
         move |action| match action {
             TrayAction::ToggleVisibility => {
                 let ui_cb = ui_tray.clone();
@@ -1689,6 +1734,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let next = !st.borrow().cfg.locked;
                         set_position_locked(&st, &ui_cb, next);
+                    }
+                });
+            }
+            TrayAction::ToggleClickThrough => {
+                let ui_cb = ui_tray.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(st) =
+                        UI_HANDLES.with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                    {
+                        toggle_click_through(&st, &ui_cb);
                     }
                 });
             }
@@ -2224,16 +2279,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // чтобы не мигал стандартный заголовок "WinIsland" при первом запуске.
                 window::hide_window(hwnd);
 
-                let (init_toggle_hk, init_mic_hk) = {
+                let (init_toggle_hk, init_mic_hk, init_ct_hk) = {
                     let st = state_init.borrow();
-                    (st.cfg.hotkey_toggle, st.cfg.hotkey_mic_mute)
+                    (
+                        st.cfg.hotkey_toggle,
+                        st.cfg.hotkey_mic_mute,
+                        st.cfg.hotkey_click_through,
+                    )
                 };
                 let ui_hotkey = ui_init.clone();
+                let ui_ct = ui_init.clone();
                 let mx_hotkey = Arc::clone(&mixer_hotkey);
                 let backdrop = window::configure_island_window(
                     hwnd,
                     init_toggle_hk,
                     init_mic_hk,
+                    init_ct_hk,
                     move || {
                         let ui_cb = ui_hotkey.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -2246,6 +2307,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     move || {
                         mx_hotkey.toggle_mic_mute();
+                    },
+                    move || {
+                        let ui_cb = ui_ct.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(st) = UI_HANDLES
+                                .with(|cell| cell.borrow().as_ref().map(|h| Rc::clone(&h.state)))
+                            {
+                                toggle_click_through(&st, &ui_cb);
+                            }
+                        });
                     },
                 );
 
@@ -2486,6 +2557,7 @@ fn sync_settings_ui(state: &Rc<RefCell<IslandState>>) {
         sw.set_island_style_idx(st.cfg.style.to_index());
         sw.set_lite_mode(st.cfg.lite_mode);
         sw.set_gaming_mode(st.cfg.gaming_mode);
+        sw.set_click_through(st.click_through);
         sw.set_dock_edge_idx(st.cfg.dock_edge.to_index());
         sw.set_position_locked(st.cfg.locked);
         sw.set_monitor_count(st.monitors.len() as i32);
@@ -2498,6 +2570,7 @@ fn sync_settings_ui(state: &Rc<RefCell<IslandState>>) {
         sw.set_show_perf_hud(st.cfg.show_perf_hud);
         sw.set_hotkey_toggle_label(st.cfg.hotkey_toggle.format().into());
         sw.set_hotkey_mic_label(st.cfg.hotkey_mic_mute.format().into());
+        sw.set_hotkey_click_through_label(st.cfg.hotkey_click_through.format().into());
         sw.set_autostart_enabled(autostart::is_enabled());
     });
 }
@@ -2547,6 +2620,13 @@ fn open_settings_window(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandW
         let ui_cb = ui_weak.clone();
         sw.on_toggle_gaming_mode(move || {
             toggle_gaming_mode(&st, &ui_cb);
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        let ui_cb = ui_weak.clone();
+        sw.on_toggle_click_through(move || {
+            toggle_click_through(&st, &ui_cb);
         });
     }
     {
@@ -2653,32 +2733,37 @@ fn open_settings_window(state: &Rc<RefCell<IslandState>>, ui_weak: &Weak<IslandW
                 shift,
                 vk,
             };
-            let (ok, toggle_label) = {
+            let (ok, toggle_label, ct_label) = {
                 let mut g = st.borrow_mut();
                 let reg_ok = if let Some(hwnd) = g.hwnd {
-                    if target == 1 {
-                        window::register_toggle_hotkey(hwnd, hk)
-                    } else {
-                        window::register_mic_hotkey(hwnd, hk)
+                    match target {
+                        1 => window::register_toggle_hotkey(hwnd, hk),
+                        2 => window::register_mic_hotkey(hwnd, hk),
+                        _ => window::register_click_through_hotkey(hwnd, hk),
                     }
                 } else {
                     true
                 };
                 if reg_ok {
-                    if target == 1 {
-                        g.cfg.hotkey_toggle = hk;
-                    } else {
-                        g.cfg.hotkey_mic_mute = hk;
+                    match target {
+                        1 => g.cfg.hotkey_toggle = hk,
+                        2 => g.cfg.hotkey_mic_mute = hk,
+                        _ => g.cfg.hotkey_click_through = hk,
                     }
                     g.cfg.save();
                 }
-                (reg_ok, g.cfg.hotkey_toggle.format())
+                (
+                    reg_ok,
+                    g.cfg.hotkey_toggle.format(),
+                    g.cfg.hotkey_click_through.format(),
+                )
             };
 
             if ok {
                 UI_HANDLES.with(|cell| {
                     if let Some(tray) = cell.borrow().as_ref().and_then(|h| h.tray.as_ref()) {
                         tray.set_toggle_label(lang, &toggle_label);
+                        tray.set_click_through_label(lang, &ct_label);
                     }
                 });
                 s.set_recording_target(0);

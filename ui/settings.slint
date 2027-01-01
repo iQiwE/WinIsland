@@ -93,6 +93,7 @@ export component SettingsWindow inherits Window {
     in property <int> island-style-idx: 0;
     in property <bool> lite-mode: false;
     in property <bool> gaming-mode: false;
+    in property <bool> click-through: false;
     in property <int> dock-edge-idx: 0;
     in property <bool> position-locked: false;
     in property <int> monitor-count: 1;
@@ -108,13 +109,15 @@ export component SettingsWindow inherits Window {
 
     in property <string> hotkey-toggle-label: "Alt+Shift+I";
     in property <string> hotkey-mic-label: "Alt+Shift+M";
-    in property <int> recording-target: 0; // 0 = none, 1 = toggle, 2 = mic mute
+    in property <string> hotkey-click-through-label: "Alt+Shift+C";
+    in property <int> recording-target: 0; // 0 = none, 1 = toggle, 2 = mic mute, 3 = click-through
     in property <string> hotkey-hint: "";
 
     callback set-language(int);
     callback set-style(int);
     callback toggle-lite-mode();
     callback toggle-gaming-mode();
+    callback toggle-click-through();
     callback set-dock-edge(int);
     callback toggle-lock();
     callback reset-layout();
@@ -245,6 +248,12 @@ export component SettingsWindow inherits Window {
                         label: root.lang-idx == 0 ? "Gaming Mode (Auto)" : "Игровой режим (авто)";
                         checked: root.gaming-mode;
                         toggled => { root.toggle-gaming-mode(); }
+                    }
+
+                    SettingToggleRow {
+                        label: root.lang-idx == 0 ? "Click-Through Mode" : "Сквозной клик (Click-Through)";
+                        checked: root.click-through;
+                        toggled => { root.toggle-click-through(); }
                     }
                 }
             }
@@ -453,6 +462,51 @@ export component SettingsWindow inherits Window {
                                 mouse-cursor: pointer;
                                 clicked => {
                                     root.start-record-hotkey(2);
+                                    key-scope.focus();
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 26px;
+                        spacing: 8px;
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.lang-idx == 0 ? "Click-Through Mode" : "Сквозной клик (Click-Through)";
+                            font-size: 12px;
+                            color: rgba(255, 255, 255, 0.86);
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 132px;
+                            height: 24px;
+                            border-radius: 6px;
+                            background: root.recording-target == 3
+                                ? rgba(245, 184, 90, 0.22)
+                                : (hk3-touch.has-hover ? rgba(255, 255, 255, 0.12) : rgba(255, 255, 255, 0.07));
+                            border-width: 1px;
+                            border-color: root.recording-target == 3
+                                ? #f5b85a
+                                : rgba(255, 255, 255, 0.12);
+
+                            Text {
+                                text: root.recording-target == 3
+                                    ? (root.lang-idx == 0 ? "Press keys..." : "Нажмите клавиши...")
+                                    : root.hotkey-click-through-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: root.recording-target == 3 ? #f5b85a : #f5f5fa;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            hk3-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.start-record-hotkey(3);
                                     key-scope.focus();
                                 }
                             }
